@@ -200,6 +200,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
     private void RebuildMods()
     {
+        if (ModList is null) return;
         var filter = SearchBox?.Text?.Trim() ?? "";
         var selectedId = (ModList.SelectedItem as ModItem)?.Record.Id;
 

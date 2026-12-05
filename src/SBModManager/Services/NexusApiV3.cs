@@ -28,7 +28,6 @@ public static class NexusApiV3
             filters = new
             {
                 games = new[] { domain },
-                include_adult = true,
             },
             sort = new
             {
