@@ -27,13 +27,15 @@ public static class DependencyChecker
         var state = State;
         var issues = new List<DependencyIssue>();
 
-        var needsCns = record.CnsFits.Count > 0 ||
-                       record.CnsCharacters.Count > 0 ||
-                       record.CnsOutfitTypes.Count > 0 ||
-                       record.Files.Any(f => f.EndsWith(".dekcns.json", StringComparison.OrdinalIgnoreCase) ||
-                                             f.EndsWith(".dekani.json", StringComparison.OrdinalIgnoreCase));
+        var isSelfCnsBase = IsCnsBaseRecord(record);
+        var needsCns = !isSelfCnsBase &&
+                       (record.CnsFits.Count > 0 ||
+                        record.CnsCharacters.Count > 0 ||
+                        record.CnsOutfitTypes.Count > 0 ||
+                        record.Files.Any(f => f.EndsWith(".dekcns.json", StringComparison.OrdinalIgnoreCase) ||
+                                              f.EndsWith(".dekani.json", StringComparison.OrdinalIgnoreCase)));
 
-        var hasCnsBase = HasCnsBase(state, record.Id);
+        var hasCnsBase = isSelfCnsBase || HasCnsBase(state, record.Id);
         var reportedMissingCns = false;
         if (needsCns && !hasCnsBase)
         {
@@ -61,7 +63,7 @@ public static class DependencyChecker
         foreach (var requirement in record.CnsRequirements)
         {
             if (string.IsNullOrWhiteSpace(requirement)) continue;
-            if (requirement.Equals("None", StringComparison.OrdinalIgnoreCase)) continue;
+            if (IsBuiltInGameRequirement(requirement)) continue;
 
             if (requirement.Contains("CNS", StringComparison.OrdinalIgnoreCase))
             {
@@ -97,6 +99,44 @@ public static class DependencyChecker
         return issues;
     }
 
+    /// <summary>
+    /// DekCNS json <c>Requirement</c> fields often hold game-internal unlock flags (e.g. CheckSaveData)
+    /// or official DLC identifiers (NikkeDLC / NierDLC / TachyonDLC), not third-party Nexus mods.
+    /// </summary>
+    internal static bool IsBuiltInGameRequirement(string requirement)
+    {
+        var trimmed = requirement.Trim();
+        if (trimmed.Equals("None", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("null", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (trimmed.StartsWith("CheckSaveData", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (trimmed.EndsWith("DLC", StringComparison.OrdinalIgnoreCase) &&
+            trimmed.Length <= 24 &&
+            !trimmed.Contains(' '))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsCnsBaseRecord(ModRecord m)
+    {
+        if (m.Type == ModType.Ue4ss &&
+            string.Equals(m.FolderName, "DekCNS", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return m.Files.Any(f =>
+            f.Contains(@"ue4ss\Mods\DekCNS", StringComparison.OrdinalIgnoreCase) ||
+            f.Contains(@"ue4ss/Mods/DekCNS", StringComparison.OrdinalIgnoreCase) ||
+            f.EndsWith(@"DekCNS\scripts\main.lua", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static bool HasCnsBase(IAppState state, string excludeModId)
     {
         // Check if DekCNS script is already deployed in the game folder.
@@ -106,12 +146,9 @@ public static class DependencyChecker
             if (Directory.Exists(dekCnsDir)) return true;
         }
 
-        // Otherwise check enabled (or installed) CNS base mods in the library, excluding this outfit itself.
+        // Otherwise check installed CNS base mods in the library, excluding this outfit itself.
         return state.Library.Any(m =>
             !string.Equals(m.Id, excludeModId, StringComparison.OrdinalIgnoreCase) &&
-            m.Files.Any(f =>
-                f.Contains(@"ue4ss\Mods\DekCNS", StringComparison.OrdinalIgnoreCase) ||
-                f.Contains(@"ue4ss/Mods/DekCNS", StringComparison.OrdinalIgnoreCase) ||
-                f.EndsWith(@"DekCNS\scripts\main.lua", StringComparison.OrdinalIgnoreCase)));
+            IsCnsBaseRecord(m));
     }
 }

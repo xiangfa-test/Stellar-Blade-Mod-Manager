@@ -335,6 +335,24 @@ public static partial class SelfTest
         }, false);
         check("本地化隔离：InfoBar Title 与 Message 缓存互不覆盖", infoBarOk);
 
+        // ------------------------------------------------------------ 10b. DependencyChecker built-in DLC & CNS self-check
+        var cnsBaseSelf = new ModRecord
+        {
+            Name = "CustomNanosuitSystem",
+            Type = ModType.GameRoot,
+            Files = new List<string>
+            {
+                @"SB\Binaries\Win64\ue4ss\Mods\DekCNS\Scripts\main.lua",
+                @"SB\Content\Paks\~mods\CustomNanosuitSystem\Cosmetics\Default.dekcns.json",
+            },
+            CnsRequirements = new List<string> { "CheckSaveData", "NikkeDLC", "NierDLC" },
+        };
+        check("依赖检测：CNS 基础包不自报缺失且过滤游戏内置 DLC/存档标记",
+            DependencyChecker.Check(cnsBaseSelf).Count == 0 &&
+            DependencyChecker.IsBuiltInGameRequirement("CheckSaveData-BS_02") &&
+            DependencyChecker.IsBuiltInGameRequirement("NikkeDLC") &&
+            !DependencyChecker.IsBuiltInGameRequirement("CustomBodyFramework"));
+
         // ------------------------------------------------------------ 11. Custom Mod Library Directory & Migration
         var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var driveRoot = Path.GetPathRoot(workRoot) ?? @"C:\";
