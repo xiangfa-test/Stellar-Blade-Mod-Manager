@@ -68,6 +68,15 @@
                 PlaceholderText="标签（可输入）"
                 SelectionChanged="Tag_Changed"
                 TextSubmitted="Tag_Submitted" />
+            <ComboBox
+                x:Name="AdultBox"
+                MinWidth="136"
+                SelectionChanged="Adult_Changed"
+                ToolTipService.ToolTip="筛选是否包含成人内容（18+）">
+                <ComboBoxItem Content="全部内容（含成人）" Tag="include" />
+                <ComboBoxItem Content="隐藏成人内容" Tag="exclude" />
+                <ComboBoxItem Content="仅成人内容" Tag="only" />
+            </ComboBox>
             <Button x:Name="RefreshButton" Click="Refresh_Click" Content="刷新" />
             <Button
                 x:Name="ViewModeButton"
@@ -134,6 +143,22 @@
                                 <StackPanel>
                                     <Grid Height="144" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
                                         <Image Stretch="UniformToFill" Source="{x:Bind Thumbnail}" />
+                                        <Border
+                                            Margin="8"
+                                            Padding="6,2"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Top"
+                                            Background="{ThemeResource SystemFillColorCriticalBackgroundBrush}"
+                                            BorderBrush="{ThemeResource SystemFillColorCriticalBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Visibility="{x:Bind AdultVisibility}">
+                                            <TextBlock
+                                                FontSize="11"
+                                                FontWeight="SemiBold"
+                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                Text="18+" />
+                                        </Border>
                                         <Border
                                             Margin="8"
                                             Padding="7,2"
@@ -213,6 +238,19 @@
                                 <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                                        <Border
+                                            Padding="6,1"
+                                            Background="{ThemeResource SystemFillColorCriticalBackgroundBrush}"
+                                            BorderBrush="{ThemeResource SystemFillColorCriticalBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Visibility="{x:Bind AdultVisibility}">
+                                            <TextBlock
+                                                FontSize="11"
+                                                FontWeight="SemiBold"
+                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                Text="18+" />
+                                        </Border>
                                         <Border
                                             Padding="6,1"
                                             Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}"

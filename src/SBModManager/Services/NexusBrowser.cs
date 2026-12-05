@@ -31,7 +31,8 @@ public sealed class NexusModSummary
 public static class NexusBrowser
 {
     public static async Task<List<NexusModSummary>> GetListAsync(string domain, string? apiKey,
-        string kind = "latest_updated", string? search = null, int count = 120, CancellationToken ct = default)
+        string kind = "latest_updated", string? search = null, int count = 120,
+        CancellationToken ct = default, string adultFilter = "include")
     {
         var sort = kind switch
         {
@@ -50,7 +51,7 @@ public static class NexusBrowser
 
         for (var page = 1; page <= pages; page++)
         {
-            var pageResult = await NexusApiV3.SearchAsync(domain, sort, page, pageSize, apiKey, search, ct)
+            var pageResult = await NexusApiV3.SearchAsync(domain, sort, page, pageSize, apiKey, search, ct, adultFilter)
                 .ConfigureAwait(false);
             result.AddRange(pageResult.Mods);
             if (result.Count >= count || pageResult.RawCount < pageSize) break;

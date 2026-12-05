@@ -14,6 +14,8 @@ public sealed class NexusItem
     public string Summary { get; set; } = "";
     public string Meta { get; set; } = "";
     public BitmapImage? Thumbnail { get; set; }
+    public bool IsAdult { get; set; }
+    public Visibility AdultVisibility => IsAdult ? Visibility.Visible : Visibility.Collapsed;
     public bool IsInstalled { get; set; }
     public Visibility InstalledVisibility => IsInstalled ? Visibility.Visible : Visibility.Collapsed;
     public string InstalledText => Localization.T("已安装");
@@ -43,6 +45,12 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
         ApplyViewMode();
         _suppressFilter = true;
         KindBox.SelectedIndex = 0;
+        AdultBox.SelectedIndex = State.Config.NexusAdultFilter switch
+        {
+            "exclude" => 1,
+            "only" => 2,
+            _ => 0,
+        };
         _suppressFilter = false;
         Loaded += OnPageLoaded;
     }
@@ -146,6 +154,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 : typed;
         }
         var text = SearchBox.Text?.Trim();
+        var adultFilter = (AdultBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "include";
 
         _loadCts?.Cancel();
         _loadCts?.Dispose();
@@ -168,11 +177,11 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                     "latest_added" => "createdAt",
                     _ => "updatedAt",
                 };
-                list = await NexusGraphQl.SearchAsync(State.Config.NexusGameDomain, tag, text, sortField, 100, ct);
+                list = await NexusGraphQl.SearchAsync(State.Config.NexusGameDomain, tag, text, sortField, 100, ct, adultFilter);
             }
             else
             {
-                list = await NexusBrowser.GetListAsync(State.Config.NexusGameDomain, key, kind, text, 120, ct);
+                list = await NexusBrowser.GetListAsync(State.Config.NexusGameDomain, key, kind, text, 120, ct, adultFilter);
             }
 
             if (gen != _loadGeneration || ct.IsCancellationRequested) return;
@@ -261,6 +270,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 Summary = string.IsNullOrWhiteSpace(mod.Summary) ? mod.Category : mod.Summary,
                 Meta = mod.MetaText,
                 Thumbnail = TryImage(mod.PictureUrl),
+                IsAdult = mod.Adult,
                 IsInstalled = installedIds.Contains(mod.ModId),
             });
         }
@@ -339,6 +349,25 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
         catch (Exception ex)
         {
             Log.Error("界面操作失败: Kind_Changed", ex);
+        }
+    }
+
+    private async void Adult_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        try
+        {
+            if (!IsLoaded || _suppressFilter || AdultBox.SelectedIndex < 0) return;
+            var mode = (AdultBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "include";
+            if (!string.Equals(State.Config.NexusAdultFilter, mode, StringComparison.OrdinalIgnoreCase))
+            {
+                State.Config.NexusAdultFilter = mode;
+                State.SaveConfig();
+            }
+            await LoadAsync();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("界面操作失败: Adult_Changed", ex);
         }
     }
 

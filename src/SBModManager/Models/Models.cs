@@ -150,6 +150,9 @@ public sealed class AppConfig
 
     public string NexusGameDomain { get; set; } = "stellarblade";
 
+    /// <summary>Nexus browse adult content filter: "include" (all), "exclude" (hide adult), or "only" (adult only).</summary>
+    public string NexusAdultFilter { get; set; } = "include";
+
     /// <summary>Ask for administrator rights on startup (relaunches itself elevated).</summary>
     public bool ElevateOnStartup { get; set; } = true;
 

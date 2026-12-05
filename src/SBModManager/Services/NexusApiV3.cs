@@ -21,13 +21,15 @@ public static class NexusApiV3
 
     /// <summary>Search is public (no API key needed); a key only filters blocked content.</summary>
     public static async Task<SearchPage> SearchAsync(string domain, string sortField, int page, int pageSize,
-        string? apiKey, string? query, CancellationToken ct = default)
+        string? apiKey, string? query, CancellationToken ct = default, string adultFilter = "include")
     {
+        var adultMode = adultFilter is "exclude" or "only" ? adultFilter : "include";
         var body = new
         {
             filters = new
             {
                 games = new[] { domain },
+                adult = adultMode,
             },
             sort = new
             {

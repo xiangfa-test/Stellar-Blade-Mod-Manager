@@ -41,7 +41,7 @@ public static class NexusGraphQl
         """;
 
     public static async Task<List<NexusModSummary>> SearchAsync(string domain, string? tag, string? text,
-        string sortField, int count, CancellationToken ct = default)
+        string sortField, int count, CancellationToken ct = default, string adultFilter = "include")
     {
         var filter = new Dictionary<string, object>
         {
@@ -54,6 +54,14 @@ public static class NexusGraphQl
         if (!string.IsNullOrWhiteSpace(text))
         {
             filter["name"] = new { value = text, op = "WILDCARD" };
+        }
+        if (string.Equals(adultFilter, "exclude", StringComparison.OrdinalIgnoreCase))
+        {
+            filter["adultContent"] = new { value = false };
+        }
+        else if (string.Equals(adultFilter, "only", StringComparison.OrdinalIgnoreCase))
+        {
+            filter["adultContent"] = new { value = true };
         }
 
         var sortKey = sortField switch
