@@ -334,5 +334,64 @@ public static partial class SelfTest
             return bar.Title != bar.Message;
         }, false);
         check("本地化隔离：InfoBar Title 与 Message 缓存互不覆盖", infoBarOk);
+
+        // ------------------------------------------------------------ 11. Custom Mod Library Directory & Migration
+        var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var driveRoot = Path.GetPathRoot(workRoot) ?? @"C:\";
+        check("模组库路径校验：拦截磁盘根、系统目录、游戏目录与数据根目录",
+            LibraryLocationService.ValidateTarget(driveRoot, gameDir) is not null &&
+            LibraryLocationService.ValidateTarget(winDir, gameDir) is not null &&
+            LibraryLocationService.ValidateTarget(gameDir, gameDir) is not null &&
+            LibraryLocationService.ValidateTarget(Path.Combine(gameDir, "SB"), gameDir) is not null &&
+            LibraryLocationService.ValidateTarget(AppPaths.Root, gameDir) is not null &&
+            LibraryLocationService.ValidateTarget(AppPaths.BackupsRoot, gameDir) is not null &&
+            LibraryLocationService.IsParentOrChild(workRoot, Path.Combine(workRoot, "child")));
+
+        var origLibDir = AppServices.State.Config.LibraryDir;
+        var origCustom = AppPaths.IsCustomModsRoot ? AppPaths.ModsRoot : null;
+        var customLib = Path.Combine(Path.GetTempPath(), "sbmm-selftest-lib-" + Guid.NewGuid().ToString("N")[..8]);
+        tempCleanup.Add(customLib);
+        var libMod = new ModRecord { Name = "RegCustomLibMod", Type = ModType.Pak, Priority = 60 };
+        var libModOrigDir = AppPaths.ModDir(libMod.Id);
+        try
+        {
+            Directory.CreateDirectory(libModOrigDir);
+            File.WriteAllText(Path.Combine(libModOrigDir, "CustomLib_P.pak"), "LIB-DATA");
+            libMod.Files = new List<string> { "CustomLib_P.pak" };
+            ModStore.Save(libMod);
+            AppServices.State.ReloadLibrary();
+            var enabledBefore = ModActions.Enable(libMod);
+
+            var sw1 = LibraryLocationService.SwitchTo(customLib, migrateExisting: true);
+            var movedFile = Path.Combine(customLib, libMod.Id, "CustomLib_P.pak");
+            var switchedOk = sw1.Success &&
+                             AppPaths.IsCustomModsRoot &&
+                             string.Equals(AppPaths.ModsRoot, customLib, StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(AppServices.State.Config.LibraryDir, customLib, StringComparison.OrdinalIgnoreCase) &&
+                             File.Exists(movedFile) &&
+                             !Directory.Exists(libModOrigDir) &&
+                             AppServices.State.Library.Any(m => m.Id == libMod.Id);
+            check("自定义模组库：迁移并切换路径后模组与部署保持完整",
+                enabledBefore.Success && switchedOk,
+                sw1.Error ?? $"migrated={sw1.MigratedCount} redeployed={sw1.Redeployed}");
+
+            var swBack = LibraryLocationService.SwitchTo(null, migrateExisting: true);
+            var restoredFile = Path.Combine(AppPaths.DefaultModsRoot, libMod.Id, "CustomLib_P.pak");
+            check("自定义模组库：恢复默认路径后模组完整迁回",
+                swBack.Success &&
+                !AppPaths.IsCustomModsRoot &&
+                AppServices.State.Config.LibraryDir is null &&
+                File.Exists(restoredFile) &&
+                !Directory.Exists(Path.Combine(customLib, libMod.Id)),
+                swBack.Error);
+        }
+        finally
+        {
+            try { ModActions.Delete(libMod); } catch { }
+            AppPaths.SetCustomModsRoot(origCustom);
+            AppServices.State.Config.LibraryDir = origLibDir;
+            AppServices.State.SaveConfig();
+            AppServices.State.ReloadLibrary();
+        }
     }
 }

@@ -96,15 +96,52 @@ public sealed class AppState : IAppState
             }
         }
 
+        ApplyConfiguredLibraryDir();
+
         ReloadLibrary();
 
         // One-time data migrations live in their own service so this class only loads/saves.
         Migrations.RunPending(this);
 
         Log.Info("数据目录: " + AppPaths.Root + (AppPaths.RootResolutionLog.Count > 1 ? " (候选: " + string.Join("; ", AppPaths.RootResolutionLog) + ")" : ""));
+        Log.Info("模组库目录: " + AppPaths.ModsRoot + (AppPaths.IsCustomModsRoot ? " (自定义)" : " (默认)"));
         var version = typeof(AppState).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
         Log.Info($"剑星 MOD 管理器 {version} | 作者: xiangfa-test | 辅助开发: DeepSeek");
         Log.Info($"启动完成。游戏目录={GameDir ?? "(未设置)"}，库内模组={Library.Count}，已启用={Deployed.Mods.Count}");
+    }
+
+    private void ApplyConfiguredLibraryDir()
+    {
+        if (string.IsNullOrWhiteSpace(Config.LibraryDir))
+        {
+            AppPaths.SetCustomModsRoot(null);
+            return;
+        }
+
+        var error = LibraryLocationService.ValidateTarget(
+            Config.LibraryDir, GameDir, currentModsRoot: null, allowSameAsCurrent: true);
+        if (error is not null)
+        {
+            // Keep Config.LibraryDir untouched so unplugging an external drive does not erase the setting.
+            AppPaths.SetCustomModsRoot(null, error);
+            Log.Warn($"自定义模组库目录不可用，本次已回退到默认目录: {Config.LibraryDir}（{error}）");
+            return;
+        }
+
+        AppPaths.SetCustomModsRoot(Config.LibraryDir);
+        try
+        {
+            Directory.CreateDirectory(AppPaths.ModsRoot);
+            if (AppPaths.IsCustomModsRoot)
+            {
+                FileSafe.CleanupStale(AppPaths.ModsRoot);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppPaths.SetCustomModsRoot(null, ex.Message);
+            Log.Warn($"无法访问自定义模组库目录，本次已回退到默认目录: {Config.LibraryDir}（{ex.Message}）");
+        }
     }
 
     private static void NormalizeDeployState(DeployState state)

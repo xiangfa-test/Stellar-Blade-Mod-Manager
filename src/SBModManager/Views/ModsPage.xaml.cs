@@ -17,6 +17,7 @@ namespace SBModManager.Views;
 public sealed partial class ModsPage : Page, ILanguageAwarePage
 {
     private bool _initialized;
+    private string _loadedModsRoot = "";
     private static bool _shownDataDirNotice;
     private bool _suppressVersionChange;
     private bool _nxmHandled;
@@ -54,9 +55,10 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         Ui.ScrollBarAutoHide.AttachToElement(ExternalList);
         Loaded += (_, _) =>
         {
-                if (!_initialized)
+            if (!_initialized)
             {
                 _initialized = true;
+                _loadedModsRoot = AppPaths.ModsRoot;
                 Reload();
                 HandlePendingExternal();
                 if (!_nxmHandled && Program.NxmUrl is { } nxm)
@@ -64,6 +66,11 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     _nxmHandled = true;
                     UiTask.Safe(() => HandleNxmAsync(nxm));
                 }
+            }
+            else if (!string.Equals(_loadedModsRoot, AppPaths.ModsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                _loadedModsRoot = AppPaths.ModsRoot;
+                Reload();
             }
         };
     }

@@ -181,6 +181,7 @@ public static class FileSafe
             var cutoff = DateTime.UtcNow - (olderThan ?? TimeSpan.FromHours(1));
             var backupsRoot = Path.GetFullPath(Path.Combine(root, "backups")).TrimEnd('\\') + '\\';
             var modsRoot = Path.GetFullPath(Path.Combine(root, "mods")).TrimEnd('\\') + '\\';
+            var activeModsRoot = Path.GetFullPath(AppPaths.ModsRoot).TrimEnd('\\') + '\\';
             var options = new EnumerationOptions
             {
                 RecurseSubdirectories = true,
@@ -196,7 +197,9 @@ public static class FileSafe
 
                     var full = Path.GetFullPath(file);
                     if (full.StartsWith(backupsRoot, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (full.StartsWith(modsRoot, StringComparison.OrdinalIgnoreCase) &&
+                    var inMods = full.StartsWith(modsRoot, StringComparison.OrdinalIgnoreCase) ||
+                                 full.StartsWith(activeModsRoot, StringComparison.OrdinalIgnoreCase);
+                    if (inMods &&
                         !name.StartsWith(ModStore.MetaFileName + ".tmp-", StringComparison.OrdinalIgnoreCase))
                     {
                         // Never touch arbitrary payload files inside imported mod directories.

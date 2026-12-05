@@ -8,6 +8,7 @@ public sealed partial class AboutPage : Page, ILanguageAwarePage
     public AboutPage()
     {
         InitializeComponent();
+        Loaded += (_, _) => RefreshDynamicText();
         RefreshDynamicText();
     }
 

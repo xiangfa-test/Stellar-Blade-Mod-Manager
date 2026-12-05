@@ -14,7 +14,34 @@ public static class AppPaths
     /// </summary>
     public static string Root { get; } = ResolveRoot();
 
-    public static string ModsRoot => Path.Combine(Root, "mods");
+    private static volatile string? _customModsRoot;
+
+    /// <summary>Default mod library folder under <see cref="Root"/>.</summary>
+    public static string DefaultModsRoot => Path.Combine(Root, "mods");
+
+    /// <summary>Active mod library folder (custom <see cref="Models.AppConfig.LibraryDir"/> when set, otherwise <see cref="DefaultModsRoot"/>).</summary>
+    public static string ModsRoot => string.IsNullOrWhiteSpace(_customModsRoot) ? DefaultModsRoot : _customModsRoot!;
+
+    /// <summary>True when a custom mod library path is currently active.</summary>
+    public static bool IsCustomModsRoot => !string.IsNullOrWhiteSpace(_customModsRoot);
+
+    /// <summary>Non-null if the configured custom library path was unavailable at startup and we fell back to default.</summary>
+    public static string? LibraryFallbackWarning { get; private set; }
+
+    public static void SetCustomModsRoot(string? dir, string? fallbackWarning = null)
+    {
+        LibraryFallbackWarning = fallbackWarning;
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            _customModsRoot = null;
+            return;
+        }
+
+        var full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var defaultFull = Path.GetFullPath(DefaultModsRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        _customModsRoot = string.Equals(full, defaultFull, StringComparison.OrdinalIgnoreCase) ? null : full;
+    }
+
     public static string BackupsRoot => Path.Combine(Root, "backups");
     public static string LogsRoot => Path.Combine(Root, "logs");
     public static string TempRoot => Path.Combine(Root, "tmp");
@@ -64,7 +91,7 @@ public static class AppPaths
     }
 
     /// <summary>Verify a directory is truly writable (creating subdirectories and files).</summary>
-    private static bool TryPrepare(string dir)
+    public static bool TryPrepare(string dir)
     {
         try
         {
