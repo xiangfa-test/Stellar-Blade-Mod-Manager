@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 
 namespace SBModManager.Services;
@@ -15,7 +16,13 @@ public static class Localization
 {
     public const string DefaultLanguage = "zh-CN";
 
-    private static readonly ConditionalWeakTable<DependencyObject, string> Originals = new();
+    private sealed class ElementCache
+    {
+        public Dictionary<string, (string Source, string Applied)> Props { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static readonly ConditionalWeakTable<DependencyObject, ElementCache> Originals = new();
+    private static readonly ConditionalWeakTable<ComboBox, Dictionary<int, string>> ComboStringOriginals = new();
     private static Dictionary<string, string> _table = new(StringComparer.Ordinal);
 
     public static string CurrentLanguage { get; private set; } = DefaultLanguage;
@@ -83,9 +90,7 @@ public static class Localization
     }
 
     /// <summary>
-    /// Translate every known string below <paramref name="root"/>. Failures are isolated per node:
-    /// WinUI throws for some elements (for example inside a collapsed ScrollViewer), and a single
-    /// throw used to abort the whole subtree, silently leaving later controls in Chinese.
+    /// Translate every known string below <paramref name="root"/>. Failures are isolated per node.
     /// </summary>
     public static void Apply(DependencyObject? root)
     {
@@ -127,64 +132,173 @@ public static class Localization
         }
     }
 
-    private static string Original(DependencyObject element, string current, string fallbackKey)
+    /// <summary>
+    /// Translate one named property on <paramref name="element"/> without colliding with other
+    /// properties on the same control (e.g. InfoBar.Title vs InfoBar.Message) and without
+    /// overwriting dynamic strings written by page code over an earlier placeholder.
+    /// </summary>
+    private static string TranslateProp(DependencyObject element, string prop, string current)
     {
-        if (Originals.TryGetValue(element, out var stored))
+        if (string.IsNullOrEmpty(current)) return current;
+
+        var cache = Originals.GetOrCreateValue(element);
+        if (cache.Props.TryGetValue(prop, out var entry))
         {
-            // The cache only helps for text that can actually be translated. A page that
-            // re-populated this element after a language switch stores a composed string
-            // (e.g. "Current: D:\..."), which is not a table key; keeping it would make the
-            // next Apply write the previous language back.
-            if (_table.ContainsKey(stored)) return stored;
-            Originals.Remove(element);
+            if (_table.ContainsKey(entry.Source) &&
+                (string.Equals(current, entry.Source, StringComparison.Ordinal) ||
+                 string.Equals(current, entry.Applied, StringComparison.Ordinal)))
+            {
+                var next = T(entry.Source);
+                cache.Props[prop] = (entry.Source, next);
+                return next;
+            }
+            cache.Props.Remove(prop);
         }
-        var value = !string.IsNullOrWhiteSpace(current) ? current : fallbackKey;
-        Originals.Add(element, value);
-        return value;
+
+        if (_table.ContainsKey(current))
+        {
+            var translated = T(current);
+            cache.Props[prop] = (current, translated);
+            return translated;
+        }
+        return current;
+    }
+
+    private static void ApplyMenuFlyout(MenuFlyout flyout)
+    {
+        foreach (var item in flyout.Items)
+        {
+            try
+            {
+                switch (item)
+                {
+                    case MenuFlyoutItem menuItem:
+                        menuItem.Text = TranslateProp(menuItem, "Text", menuItem.Text);
+                        break;
+                    case MenuFlyoutSubItem subItem:
+                        subItem.Text = TranslateProp(subItem, "Text", subItem.Text);
+                        ApplyMenuSubItems(subItem);
+                        break;
+                }
+            }
+            catch
+            {
+                // isolate per item
+            }
+        }
+    }
+
+    private static void ApplyMenuSubItems(MenuFlyoutSubItem subItem)
+    {
+        foreach (var child in subItem.Items)
+        {
+            if (child is MenuFlyoutItem mi)
+            {
+                mi.Text = TranslateProp(mi, "Text", mi.Text);
+            }
+            else if (child is MenuFlyoutSubItem nested)
+            {
+                nested.Text = TranslateProp(nested, "Text", nested.Text);
+                ApplyMenuSubItems(nested);
+            }
+        }
+    }
+
+    private static void ApplyToolTip(DependencyObject element)
+    {
+        var tip = ToolTipService.GetToolTip(element);
+        if (tip is string tipText && !string.IsNullOrEmpty(tipText))
+        {
+            var translated = TranslateProp(element, "ToolTip", tipText);
+            if (!string.Equals(translated, tipText, StringComparison.Ordinal))
+            {
+                ToolTipService.SetToolTip(element, translated);
+            }
+        }
+        else if (tip is ToolTip tipObj && tipObj.Content is string objText)
+        {
+            tipObj.Content = TranslateProp(tipObj, "Content", objText);
+        }
     }
 
     private static void ApplyElement(DependencyObject element)
     {
+        ApplyToolTip(element);
+
+        if (element is FrameworkElement { ContextFlyout: MenuFlyout ctxFlyout })
+        {
+            ApplyMenuFlyout(ctxFlyout);
+        }
+
         switch (element)
         {
             case TextBlock text:
-                text.Text = T(Original(text, text.Text, ""));
+                if (text.Inlines.Count > 1)
+                {
+                    foreach (var inline in text.Inlines)
+                    {
+                        if (inline is Run run && !string.IsNullOrEmpty(run.Text))
+                        {
+                            run.Text = TranslateProp(run, "Text", run.Text);
+                        }
+                    }
+                }
+                else
+                {
+                    text.Text = TranslateProp(text, "Text", text.Text);
+                }
                 break;
 
-            case Button button when button.Content is string content:
-                button.Content = T(Original(button, content, ""));
+            case Button button:
+                if (button.Content is string content)
+                {
+                    button.Content = TranslateProp(button, "Content", content);
+                }
+                if (button.Flyout is MenuFlyout btnFlyout)
+                {
+                    ApplyMenuFlyout(btnFlyout);
+                }
                 break;
 
             case HyperlinkButton link when link.Content is string linkText:
-                link.Content = T(Original(link, linkText, ""));
+                link.Content = TranslateProp(link, "Content", linkText);
                 break;
 
             case CheckBox check when check.Content is string checkText:
-                check.Content = T(Original(check, checkText, ""));
+                check.Content = TranslateProp(check, "Content", checkText);
                 break;
 
             case RadioButton radio when radio.Content is string radioText:
-                radio.Content = T(Original(radio, radioText, ""));
+                radio.Content = TranslateProp(radio, "Content", radioText);
                 break;
 
             case ToggleSwitch toggle:
-                // Template-provided "on/off" labels are localized by the OS language, which may
-                // not match the in-app language; set them explicitly.
                 toggle.OnContent = T("开");
                 toggle.OffContent = T("关");
                 break;
 
+            case SelectorBarItem selectorItem when !string.IsNullOrEmpty(selectorItem.Text):
+                selectorItem.Text = TranslateProp(selectorItem, "Text", selectorItem.Text);
+                break;
+
+            case AutoSuggestBox suggest when !string.IsNullOrWhiteSpace(suggest.PlaceholderText):
+                suggest.PlaceholderText = TranslateProp(suggest, "Placeholder", suggest.PlaceholderText);
+                break;
+
             case ComboBox combo:
             {
-                // Snapshot first: replacing an item while enumerating a WinRT ItemCollection
-                // throws a COMException, which aborted this ComboBox entirely (and, before the
-                // per-node isolation, every control after it in the tree).
+                if (!string.IsNullOrWhiteSpace(combo.PlaceholderText))
+                {
+                    combo.PlaceholderText = TranslateProp(combo, "Placeholder", combo.PlaceholderText);
+                }
+
                 var items = new List<object>();
                 foreach (var item in combo.Items)
                 {
                     items.Add(item);
                 }
 
+                var stringOriginals = ComboStringOriginals.GetOrCreateValue(combo);
                 var selectedIndex = combo.SelectedIndex;
                 var selectedTextChanged = false;
                 for (var index = 0; index < items.Count; index++)
@@ -192,7 +306,6 @@ public static class Localization
                     var item = items[index];
                     if (item is ComboBoxItem comboItem)
                     {
-                        // Keep the item object: pages read its Tag / SelectedItem.
                         var before = comboItem.Content as string;
                         ApplyElement(comboItem);
                         if (index == selectedIndex &&
@@ -201,24 +314,35 @@ public static class Localization
                             selectedTextChanged = true;
                         }
                     }
-                    else if (combo.ItemsSource is null &&
-                             item is string text &&
-                             _table.TryGetValue(text, out var translated) &&
-                             !string.IsNullOrEmpty(translated) &&
-                             translated != text)
+                    else if (combo.ItemsSource is null && item is string text)
                     {
-                        combo.Items[index] = translated;
-                        if (index == selectedIndex)
+                        string source;
+                        if (stringOriginals.TryGetValue(index, out var cachedOrig) && _table.ContainsKey(cachedOrig))
                         {
-                            selectedTextChanged = true;
+                            source = cachedOrig;
+                        }
+                        else if (_table.ContainsKey(text))
+                        {
+                            source = text;
+                            stringOriginals[index] = text;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+
+                        var translated = T(source);
+                        if (!string.Equals(translated, text, StringComparison.Ordinal))
+                        {
+                            combo.Items[index] = translated;
+                            if (index == selectedIndex)
+                            {
+                                selectedTextChanged = true;
+                            }
                         }
                     }
                 }
 
-                // The closed ComboBox is painted from a cached SelectionBoxItem, so translating
-                // the items alone leaves the old text on screen. Re-selecting the same index
-                // refreshes it; page handlers ignore the transient empty selection (see the
-                // "_loading / SelectedItem is null" guards in the settings page).
                 if (selectedTextChanged && selectedIndex >= 0)
                 {
                     combo.SelectedIndex = -1;
@@ -228,36 +352,37 @@ public static class Localization
             }
 
             case TextBox box when !string.IsNullOrWhiteSpace(box.PlaceholderText):
-                box.PlaceholderText = T(Original(box, box.PlaceholderText, ""));
+                box.PlaceholderText = TranslateProp(box, "Placeholder", box.PlaceholderText);
                 break;
 
             case PasswordBox password when !string.IsNullOrWhiteSpace(password.PlaceholderText):
-                password.PlaceholderText = T(Original(password, password.PlaceholderText, ""));
+                password.PlaceholderText = TranslateProp(password, "Placeholder", password.PlaceholderText);
                 break;
 
             case InfoBar bar:
-                bar.Title = T(Original(bar, bar.Title, ""));
-                bar.Message = T(Original(bar, bar.Message, ""));
+                bar.Title = TranslateProp(bar, "Title", bar.Title);
+                bar.Message = TranslateProp(bar, "Message", bar.Message);
                 break;
 
             case NavigationViewItem nav when nav.Content is string navText:
-                nav.Content = T(Original(nav, navText, ""));
+                nav.Content = TranslateProp(nav, "Content", navText);
                 break;
 
             case ComboBoxItem comboItem when comboItem.Content is string comboText:
-                comboItem.Content = T(Original(comboItem, comboText, ""));
+                comboItem.Content = TranslateProp(comboItem, "Content", comboText);
                 break;
 
             case MenuFlyoutItem menuItem:
-                menuItem.Text = T(Original(menuItem, menuItem.Text, ""));
+                menuItem.Text = TranslateProp(menuItem, "Text", menuItem.Text);
                 break;
 
             case MenuFlyoutSubItem subItem:
-                subItem.Text = T(Original(subItem, subItem.Text, ""));
+                subItem.Text = TranslateProp(subItem, "Text", subItem.Text);
+                ApplyMenuSubItems(subItem);
                 break;
 
             case ToolTip tip when tip.Content is string tipText:
-                tip.Content = T(Original(tip, tipText, ""));
+                tip.Content = TranslateProp(tip, "Content", tipText);
                 break;
         }
     }

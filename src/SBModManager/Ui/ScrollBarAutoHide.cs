@@ -14,6 +14,7 @@ namespace SBModManager.Ui;
 public static class ScrollBarAutoHide
 {
     private static readonly ConditionalWeakTable<ScrollViewer, object> Hooked = new();
+    private static readonly ConditionalWeakTable<ScrollViewer, object> Wired = new();
 
     /// <summary>
     /// Hook every ScrollViewer inside a control (for example the one a ListView creates
@@ -37,7 +38,12 @@ public static class ScrollBarAutoHide
         }
         else
         {
-            element.Loaded += (_, _) => TryHook();
+            void OnLoaded(object sender, RoutedEventArgs e)
+            {
+                element.Loaded -= OnLoaded;
+                TryHook();
+            }
+            element.Loaded += OnLoaded;
         }
     }
 
@@ -61,8 +67,7 @@ public static class ScrollBarAutoHide
     public static void Attach(ScrollViewer? scrollViewer)
     {
         if (scrollViewer is null) return;
-        if (Hooked.TryGetValue(scrollViewer, out _)) return;
-        Hooked.Add(scrollViewer, new object());
+        if (!Hooked.TryAdd(scrollViewer, new object())) return;
 
         if (scrollViewer.IsLoaded)
         {
@@ -70,7 +75,12 @@ public static class ScrollBarAutoHide
         }
         else
         {
-            scrollViewer.Loaded += (_, _) => Hook(scrollViewer);
+            void OnLoaded(object sender, RoutedEventArgs e)
+            {
+                scrollViewer.Loaded -= OnLoaded;
+                Hook(scrollViewer);
+            }
+            scrollViewer.Loaded += OnLoaded;
         }
     }
 
@@ -81,8 +91,6 @@ public static class ScrollBarAutoHide
 
         if (bars.Count == 0)
         {
-            // The template (or a collapsed panel) may not have produced the scrollbars yet.
-            // Retry on layout passes until they appear.
             var attempts = 0;
             void Retry(object? sender, object e)
             {
@@ -108,6 +116,8 @@ public static class ScrollBarAutoHide
 
     private static void Wire(ScrollViewer scrollViewer, List<ScrollBar> bars)
     {
+        if (!Wired.TryAdd(scrollViewer, new object())) return;
+
         foreach (var bar in bars)
         {
             bar.Opacity = 0;
@@ -117,24 +127,25 @@ public static class ScrollBarAutoHide
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            Fade(bars, 0);
+            if (scrollViewer.IsLoaded) Fade(bars, 0);
         };
 
         void Show()
         {
+            if (!scrollViewer.IsLoaded) return;
             Fade(bars, 1);
             timer.Stop();
             timer.Start();
         }
 
-        // Show only while scrolling or while the pointer is over the scrollbar itself,
-        // so moving the mouse across the page does not keep the bar visible.
+        scrollViewer.Unloaded += (_, _) => timer.Stop();
         scrollViewer.ViewChanged += (_, _) => Show();
         foreach (var bar in bars)
         {
             bar.PointerEntered += (_, _) => Show();
             bar.PointerExited += (_, _) =>
             {
+                if (!scrollViewer.IsLoaded) return;
                 timer.Stop();
                 timer.Start();
             };

@@ -14,6 +14,8 @@ namespace SBModManager;
 public sealed partial class MainWindow : Window
 {
     private bool _insetsApplied;
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, object> _loadedHooked = new();
+    private Storyboard? _backButtonStoryboard;
 
     public MainWindow()
     {
@@ -21,6 +23,13 @@ public sealed partial class MainWindow : Window
 
         Services.GameCrashWatcher.CrashDetected += OnGameCrashDetected;
         Services.GameCrashWatcher.StartupFailureSuspected += OnStartupFailureSuspected;
+        Closed += (_, _) =>
+        {
+            Services.GameCrashWatcher.CrashDetected -= OnGameCrashDetected;
+            Services.GameCrashWatcher.StartupFailureSuspected -= OnStartupFailureSuspected;
+            _resizeTimer?.Stop();
+            App.StopRequestPump();
+        };
         Services.Localization.Initialize(Services.AppServices.State.Config.Language);
         Title = Services.Localization.T("剑星 MOD 管理器");
 
@@ -74,10 +83,13 @@ public sealed partial class MainWindow : Window
             UpdateBackButton();
             AnimatePageIn();
 
-            // A freshly navigated page builds its visual tree after this event; apply twice.
+            // A freshly navigated page builds its visual tree after this event; hook Loaded once per cached instance.
             if (ContentFrame.Content is FrameworkElement page)
             {
-                page.Loaded += (_, _) => Services.Localization.Apply(page);
+                if (_loadedHooked.TryAdd(page, new object()))
+                {
+                    page.Loaded += (_, _) => Services.Localization.Apply(page);
+                }
                 DispatcherQueue.TryEnqueue(() => Services.Localization.Apply(page));
             }
         };
@@ -212,6 +224,7 @@ public sealed partial class MainWindow : Window
 
         AnimateTitleShift(show ? TitleBackInset : 0);
 
+        _backButtonStoryboard?.Stop();
         var fade = new DoubleAnimation
         {
             To = show ? 1 : 0,
@@ -228,10 +241,14 @@ public sealed partial class MainWindow : Window
         {
             storyboard.Completed += (_, _) =>
             {
-                BackButton.Visibility = Visibility.Collapsed;
-                BackButton.IsHitTestVisible = false;
+                if (!_backButtonShown)
+                {
+                    BackButton.Visibility = Visibility.Collapsed;
+                    BackButton.IsHitTestVisible = false;
+                }
             };
         }
+        _backButtonStoryboard = storyboard;
         storyboard.Begin();
     }
 
@@ -260,19 +277,21 @@ public sealed partial class MainWindow : Window
 
     public async void RunStartupUpdateCheck()
     {
-        if (_startupUpdateChecked) return;
-        _startupUpdateChecked = true;
-        if (!Services.AppServices.State.Config.AutoCheckUpdates) return;
-        if (!Services.AppUpdater.StartupCheckAllowed()) return;
-
         try
         {
+            if (_startupUpdateChecked) return;
+            _startupUpdateChecked = true;
+            if (!Services.AppServices.State.Config.AutoCheckUpdates) return;
+            if (!Services.AppUpdater.StartupCheckAllowed()) return;
+
             var info = await Services.AppUpdater.CheckAsync();
             if (!info.IsNewer) return;
 
-            UpdateInfoBar.Title = $"发现新版本 {info.Tag}";
-            UpdateInfoBar.Message = $"当前版本 {Services.AppUpdater.CurrentVersion}，可在「设置 → 应用更新」中下载。";
-            var action = new Button { Content = "查看更新" };
+            UpdateInfoBar.Title = string.Format(Services.Localization.T("发现新版本 {0}"), info.Tag);
+            UpdateInfoBar.Message = string.Format(
+                Services.Localization.T("当前版本 {0}，可在「设置 → 应用更新」中下载。"),
+                Services.AppUpdater.CurrentVersion);
+            var action = new Button { Content = Services.Localization.T("查看更新") };
             action.Click += (_, _) =>
             {
                 UpdateInfoBar.IsOpen = false;

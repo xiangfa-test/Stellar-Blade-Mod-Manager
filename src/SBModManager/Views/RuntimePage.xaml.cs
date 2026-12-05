@@ -28,7 +28,7 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         if (gameDir is null)
         {
             StatusLine.Text = Localization.T("尚未设置游戏目录。");
-            PathLine.Text = "请先在「设置」中指定游戏安装目录。";
+            PathLine.Text = Localization.T("请先在「设置」中指定游戏安装目录。");
         }
         else if (Deployer.IsUe4ssInstalled(gameDir))
         {
@@ -88,12 +88,13 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
             SetBusy(true);
             var changed = Ue4ssCompatFix.Apply(State.GameDir, out var message);
             Refresh();
+            var title = changed > 0 ? Localization.T("修复完成") : Localization.T("修复未完成");
             if (changed > 0)
             {
                 message += "\n\n" + Localization.T(
                     "已应用修复，请启动游戏确认；若仍无法启动，可试着把 dwmapi.dll 改名以排除 UE4SS。");
             }
-            await ShowInfoAsync(Localization.T("修复完成"), message);
+            await ShowInfoAsync(title, message);
         }
         catch (Exception ex)
         {
@@ -142,90 +143,84 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
 
     private async void InstallUe4ss_Click(object sender, RoutedEventArgs e)
     {
-        if (State.GameDir is null)
-        {
-            await ShowInfoAsync("提示", "请先在「设置」中指定《剑星》游戏目录。");
-            return;
-        }
-
-        SetBusy(true);
         string? zip = null;
         try
         {
-            ReleaseLine.Text = "正在查询 GitHub 最新 Release…";
+            if (State.GameDir is null)
+            {
+                await ShowInfoAsync(Localization.T("提示"), Localization.T("请先在「设置」中指定《剑星》游戏目录。"));
+                return;
+            }
+
+            SetBusy(true);
+            ReleaseLine.Text = Localization.T("正在查询 GitHub 最新 Release…");
             var release = await GitHubService.GetLatestReleaseAsync(State.Config.Ue4ssRepository);
             var asset = GitHubService.PickUe4ssAsset(release)
-                        ?? throw new InvalidOperationException("该 Release 中没有可用的 UE4SS zip 资源。");
+                        ?? throw new InvalidOperationException(Localization.T("该 Release 中没有可用的 UE4SS zip 资源。"));
 
-            ReleaseLine.Text = $"正在下载 {asset.Name}（{release.TagName}）…";
+            ReleaseLine.Text = string.Format(Localization.T("正在下载 {0}（{1}）…"), asset.Name, release.TagName);
             Directory.CreateDirectory(AppPaths.TempRoot);
             zip = Path.Combine(AppPaths.TempRoot, "ue4ss-" + Guid.NewGuid().ToString("N")[..6] + ".zip");
-            var progress = new Progress<double>(percent => ReleaseLine.Text = $"下载中 {percent:0}% …");
+            var progress = new Progress<double>(percent => ReleaseLine.Text = string.Format(Localization.T("下载中 {0:0}% …"), percent));
             await GitHubService.DownloadAsync(asset.DownloadUrl, zip, progress);
 
             var summary = await InstallArchiveAsync(zip, release.TagName.TrimStart('v', 'V'),
-                release.HtmlUrl, $"已从 {State.Config.Ue4ssRepository} 下载 {asset.Name}");
+                release.HtmlUrl, string.Format(Localization.T("已从 {0} 下载 {1}"), State.Config.Ue4ssRepository, asset.Name));
             ReleaseLine.Text = summary;
         }
         catch (Exception ex)
         {
             Log.Error("安装 UE4SS 失败", ex);
-            ReleaseLine.Text = "安装失败";
-            await ShowInfoAsync("安装失败", ex.Message);
+            ReleaseLine.Text = Localization.T("安装失败");
+            await ShowInfoAsync(Localization.T("安装失败"), ex.Message);
         }
         finally
         {
             SetBusy(false);
-            try
-            {
-                if (zip is not null && File.Exists(zip)) File.Delete(zip);
-            }
-            catch
-            {
-                // ignore
-            }
+            if (zip is not null) ResumableDownloader.CleanupArtifacts(zip);
         }
     }
 
     private async void InstallLocalUe4ss_Click(object sender, RoutedEventArgs e)
     {
-        if (State.GameDir is null)
-        {
-            await ShowInfoAsync("提示", "请先在「设置」中指定《剑星》游戏目录。");
-            return;
-        }
-
-        IReadOnlyList<string> files;
         try
         {
-            files = FileDialogService.PickFiles(
-                App.MainWindow is null ? IntPtr.Zero : WinRT.Interop.WindowNative.GetWindowHandle(App.MainWindow),
-                "选择 UE4SS 压缩包",
-                new FileDialogService.DialogFilter("压缩包", "*.zip;*.7z;*.rar"),
-                new FileDialogService.DialogFilter("所有文件", "*.*"));
-        }
-        catch (Exception ex)
-        {
-            await ShowInfoAsync("选择文件失败", ex.Message);
-            return;
-        }
+            if (State.GameDir is null)
+            {
+                await ShowInfoAsync(Localization.T("提示"), Localization.T("请先在「设置」中指定《剑星》游戏目录。"));
+                return;
+            }
 
-        if (files.Count == 0) return;
+            IReadOnlyList<string> files;
+            try
+            {
+                files = FileDialogService.PickFiles(
+                    App.MainWindow is null ? IntPtr.Zero : WinRT.Interop.WindowNative.GetWindowHandle(App.MainWindow),
+                    Localization.T("选择 UE4SS 压缩包"),
+                    new FileDialogService.DialogFilter(Localization.T("压缩包"), "*.zip;*.7z;*.rar"),
+                    new FileDialogService.DialogFilter(Localization.T("所有文件"), "*.*"));
+            }
+            catch (Exception ex)
+            {
+                await ShowInfoAsync(Localization.T("选择文件失败"), ex.Message);
+                return;
+            }
 
-        SetBusy(true);
-        try
-        {
+            if (files.Count == 0) return;
+
+            SetBusy(true);
             var archive = files[0];
-            ReleaseLine.Text = "正在导入 " + Path.GetFileName(archive) + " …";
+            ReleaseLine.Text = string.Format(Localization.T("正在导入 {0} …"), Path.GetFileName(archive));
             var summary = await InstallArchiveAsync(archive,
-                Path.GetFileNameWithoutExtension(archive), archive, "本地压缩包: " + Path.GetFileName(archive));
+                Path.GetFileNameWithoutExtension(archive), archive,
+                string.Format(Localization.T("本地压缩包: {0}"), Path.GetFileName(archive)));
             ReleaseLine.Text = summary;
         }
         catch (Exception ex)
         {
             Log.Error("从本地安装 UE4SS 失败", ex);
-            ReleaseLine.Text = "安装失败";
-            await ShowInfoAsync("安装失败", ex.Message);
+            ReleaseLine.Text = Localization.T("安装失败");
+            await ShowInfoAsync(Localization.T("安装失败"), ex.Message);
         }
         finally
         {
@@ -239,12 +234,12 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
     /// </summary>
     private async Task<string> InstallArchiveAsync(string archive, string version, string sourceName, string sourceLabel)
     {
-        var gameDir = State.GameDir ?? throw new InvalidOperationException("尚未设置游戏目录。");
+        var gameDir = State.GameDir ?? throw new InvalidOperationException(Localization.T("尚未设置游戏目录。"));
 
-        var imported = ModImporter.ImportArchive(archive);
+        var imported = await ModImporter.ImportArchiveAsync(archive, null);
         if (imported.Mod is null)
         {
-            throw new InvalidOperationException(imported.Error ?? "解压/导入失败。");
+            throw new InvalidOperationException(imported.Error ?? Localization.T("解压/导入失败。"));
         }
 
         var record = imported.Mod;
@@ -261,10 +256,10 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         if (!hasUe4ssFolder)
         {
             ModStore.Delete(record);
-            throw new InvalidOperationException(
-                "这个压缩包不像 UE4SS：没有找到 `ue4ss` 文件夹。");
+            throw new InvalidOperationException(Localization.T("这个压缩包不像 UE4SS：没有找到 `ue4ss` 文件夹。"));
         }
 
+        record.Type = ModType.Ue4ssRuntime;
         record.Version = version;
         record.Name = "UE4SS " + version;
         record.GroupKey = "ue4ss";
@@ -272,39 +267,50 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         record.Description = State.Config.Ue4ssRepository;
         ModStore.Save(record);
 
-        foreach (var other in State.Library.Where(m =>
-                     m.Type is ModType.Ue4ssRuntime or ModType.GameRoot &&
-                     m.Id != record.Id && State.IsEnabled(m.Id)))
+        // Only replace previous UE4SS runtimes (never unrelated GameRoot mods), and roll back on failure.
+        await Task.Run(() =>
         {
-            Deployer.Undeploy(other.Id);
-        }
+            var disabledPrev = new List<ModRecord>();
+            foreach (var other in State.Library.Where(m =>
+                         (m.Type == ModType.Ue4ssRuntime ||
+                          string.Equals(m.GroupKey, "ue4ss", StringComparison.OrdinalIgnoreCase)) &&
+                         m.Id != record.Id && State.IsEnabled(m.Id)).ToList())
+            {
+                Deployer.Undeploy(other.Id);
+                disabledPrev.Add(other);
+            }
 
-        var deploy = Deployer.Deploy(record, gameDir, force: true);
-        if (!deploy.Success)
-        {
-            throw new InvalidOperationException(deploy.Error ?? "部署失败。");
-        }
+            var deploy = Deployer.Deploy(record, gameDir, force: true);
+            if (!deploy.Success)
+            {
+                foreach (var prev in disabledPrev)
+                {
+                    Deployer.Deploy(prev, gameDir, force: true);
+                }
+                throw new InvalidOperationException(deploy.Error ?? Localization.T("部署失败。"));
+            }
+        });
 
         State.ReloadLibrary();
         Refresh();
 
         var installedOk = Deployer.IsUe4ssInstalled(gameDir);
-        var summary = $"已安装 UE4SS {version} → SB\\Binaries\\Win64（{record.Files.Count} 个文件）";
+        var summary = string.Format(Localization.T("已安装 UE4SS {0} → SB\\Binaries\\Win64（{1} 个文件）"), version, record.Files.Count);
 
         var lines = new List<string>
         {
             sourceLabel,
             "",
-            "已按手动安装方式处理：",
-            "• ue4ss 文件夹 → SB\\Binaries\\Win64\\ue4ss",
-            hasProxy ? "• dwmapi.dll → SB\\Binaries\\Win64\\dwmapi.dll" : "• 压缩包里没有 dwmapi.dll / xinput1_3.dll",
+            Localization.T("已按手动安装方式处理："),
+            Localization.T("• ue4ss 文件夹 → SB\\Binaries\\Win64\\ue4ss"),
+            hasProxy ? Localization.T("• dwmapi.dll → SB\\Binaries\\Win64\\dwmapi.dll") : Localization.T("• 压缩包里没有 dwmapi.dll / xinput1_3.dll"),
         };
         if (!installedOk)
         {
             lines.Add("");
-            lines.Add("提示：没有检测到代理 DLL（dwmapi.dll 等），UE4SS 可能不会随游戏加载。");
+            lines.Add(Localization.T("提示：没有检测到代理 DLL（dwmapi.dll 等），UE4SS 可能不会随游戏加载。"));
         }
-        await ShowInfoAsync("UE4SS 已安装", string.Join(Environment.NewLine, lines));
+        await ShowInfoAsync(Localization.T("UE4SS 已安装"), string.Join(Environment.NewLine, lines));
         return summary;
     }
 
@@ -313,36 +319,38 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         InstallUe4ssButton.IsEnabled = !busy;
         InstallLocalUe4ssButton.IsEnabled = !busy;
         CheckUe4ssButton.IsEnabled = !busy;
+        FixCompatButton.IsEnabled = !busy;
+        RevertCompatButton.IsEnabled = !busy;
     }
 
     // ---------------------------------------------------------------- version check
 
     private async void CheckUe4ss_Click(object sender, RoutedEventArgs e)
     {
-        SetBusy(true);
         try
         {
-            ReleaseLine.Text = "正在查询 GitHub 最新 Release…";
+            SetBusy(true);
+            ReleaseLine.Text = Localization.T("正在查询 GitHub 最新 Release…");
             var release = await GitHubService.GetLatestReleaseAsync(State.Config.Ue4ssRepository);
             var asset = GitHubService.PickUe4ssAsset(release);
             var installed = State.Library
-                .Where(m => m.Type is ModType.Ue4ssRuntime or ModType.GameRoot)
+                .Where(m => m.Type == ModType.Ue4ssRuntime ||
+                            string.Equals(m.GroupKey, "ue4ss", StringComparison.OrdinalIgnoreCase))
                 .Select(m => m.Version)
                 .Where(v => !string.IsNullOrWhiteSpace(v))
                 .Distinct()
                 .ToList();
-            var installedText = installed.Count == 0 ? "（未安装）" : string.Join(", ", installed);
-            ReleaseLine.Text = $"最新: {release.TagName}　已安装: {installedText}";
-            await ShowInfoAsync("UE4SS 版本",
-                $"仓库: {State.Config.Ue4ssRepository}\n最新 Release: {release.TagName}\n" +
-                $"下载资源: {asset?.Name ?? "无"}\n已安装版本: {installedText}\n\n" +
-                $"Release 页面: {release.HtmlUrl}");
+            var installedText = installed.Count == 0 ? Localization.T("（未安装）") : string.Join(", ", installed);
+            ReleaseLine.Text = string.Format(Localization.T("最新: {0}　已安装: {1}"), release.TagName, installedText);
+            await ShowInfoAsync(Localization.T("UE4SS 版本"),
+                string.Format(Localization.T("仓库: {0}\n最新 Release: {1}\n下载资源: {2}\n已安装版本: {3}\n\nRelease 页面: {4}"),
+                    State.Config.Ue4ssRepository, release.TagName, asset?.Name ?? Localization.T("无"), installedText, release.HtmlUrl));
         }
         catch (Exception ex)
         {
             Log.Error("检查 UE4SS 版本失败", ex);
-            ReleaseLine.Text = "检查失败";
-            await ShowInfoAsync("检查失败", ex.Message);
+            ReleaseLine.Text = Localization.T("检查失败");
+            await ShowInfoAsync(Localization.T("检查失败"), ex.Message);
         }
         finally
         {

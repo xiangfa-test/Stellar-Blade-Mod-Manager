@@ -499,7 +499,7 @@
                     <TextBlock
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                         Style="{StaticResource CaptionTextBlockStyle}"
-                        Text="• PAK 模组：.pak / .ucas / .utoc，自动部署到 SB/Content/Paks/~mods&#x0a;• 资源模组：散装文件（如 DEK CNS 的 json 配置），部署到 ~mods/&lt;名称&gt;&#x0a;• UE4SS 运行库：dwmapi.dll + ue4ss 目录，部署到 SB/Binaries/Win64&#x0a;• UE4SS 脚本模组：含 scripts/main.lua 的模组&#x0a;• INI 配置：部署到 %LOCALAPPDATA%\\SB\\Saved\\Config\\WindowsNoEditor"
+                        Text="• PAK 模组：.pak / .ucas / .utoc，自动部署到 SB/Content/Paks/~mods&#x0a;• 资源模组 / CNS 外观：散装文件与 .dekcns.json，部署到 ~mods/&lt;名称&gt; 或 CustomNanosuitSystem&#x0a;• 逻辑模组 / 主页视频 / 游戏根目录：分别部署到 LogicMods、Movies 或游戏根目录&#x0a;• UE4SS 运行库与脚本：分别部署到 SB/Binaries/Win64 与 ue4ss/Mods/&lt;名称&gt;&#x0a;• INI 配置：部署到 %LOCALAPPDATA%\SB\Saved\Config\WindowsNoEditor"
                         TextWrapping="Wrap" />
                 </StackPanel>
             </Border>

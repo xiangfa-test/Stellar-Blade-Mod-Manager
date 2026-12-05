@@ -120,9 +120,17 @@ public sealed partial class DebugPage : Page, ILanguageAwarePage
             Localization.T("模组数量:") + " " + State.Library.Count,
             Localization.T("已启用:") + " " + State.Library.Count(r => State.IsEnabled(r.Id)),
         });
-        var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        package.SetText(text);
-        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-        ResultText.Text = Localization.T("诊断信息已复制到剪贴板。");
+        try
+        {
+            var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetText(text);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+            ResultText.Text = Localization.T("诊断信息已复制到剪贴板。");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("复制诊断信息失败: " + ex.Message);
+            ResultText.Text = Localization.T("复制失败: ") + ex.Message;
+        }
     }
 }

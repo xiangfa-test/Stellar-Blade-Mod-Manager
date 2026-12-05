@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using SBModManager.Models;
@@ -6,14 +8,28 @@ using SBModManager.Services;
 
 namespace SBModManager.Views;
 
-public sealed class LoadOrderItem
+public sealed class LoadOrderItem : INotifyPropertyChanged
 {
+    private string _priorityText = "";
+
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public string Subtitle { get; set; } = "";
     public string EnabledText { get; set; } = "";
-    public string PriorityText { get; set; } = "";
     public bool Enabled { get; set; }
+
+    public string PriorityText
+    {
+        get => _priorityText;
+        set
+        {
+            if (_priorityText == value) return;
+            _priorityText = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(PriorityText)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 }
 
 public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
@@ -101,38 +117,51 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
         StatusText.Text = Localization.T("顺序已保存（尚未应用到游戏目录）。");
     }
 
+    private bool _applying;
+
     private async void Apply_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-        if (State.GameDir is not { } gameDir)
-        {
-            StatusText.Text = Localization.T("请先在设置里选择游戏目录。");
-            return;
-        }
-
-        SaveOrder();
-        var (ok, failed) = Deployer.RedeployAll(gameDir);
-        State.ReloadLibrary();
-        Reload();
-        StatusText.Text = string.Format(Localization.T("已按加载顺序重建部署：成功 {0}，失败 {1}。"), ok, failed);
-
-        if (failed > 0)
-        {
-            var dialog = new ContentDialog
+            if (_applying) return;
+            if (State.GameDir is not { } gameDir)
             {
-                XamlRoot = XamlRoot,
-                Title = Localization.T("部分模组部署失败"),
-                Content = new TextBlock
+                StatusText.Text = Localization.T("请先在设置里选择游戏目录。");
+                return;
+            }
+
+            _applying = true;
+            if (sender is Control ctrl) ctrl.IsEnabled = false;
+            try
+            {
+                SaveOrder();
+                StatusText.Text = Localization.T("正在按加载顺序重建部署…");
+                var (ok, failed) = await Task.Run(() => Deployer.RedeployAll(gameDir));
+                State.ReloadLibrary();
+                Reload();
+                StatusText.Text = string.Format(Localization.T("已按加载顺序重建部署：成功 {0}，失败 {1}。"), ok, failed);
+
+                if (failed > 0)
                 {
-                    TextWrapping = TextWrapping.Wrap,
-                    Text = string.Format(Localization.T("成功 {0} 个，失败 {1} 个。"), ok, failed) + "\n" +
-                           Localization.T("请查看日志或「模组管理 → 冲突链分析」了解冲突情况。"),
-                },
-                CloseButtonText = Localization.T("好"),
-            };
-            await Ui.Dialogs.ShowAsync(dialog, XamlRoot);
-        }
+                    var dialog = new ContentDialog
+                    {
+                        Title = Localization.T("部分模组部署失败"),
+                        Content = new TextBlock
+                        {
+                            TextWrapping = TextWrapping.Wrap,
+                            Text = string.Format(Localization.T("成功 {0} 个，失败 {1} 个。"), ok, failed) + "\n" +
+                                   Localization.T("请查看日志或「模组管理 → 冲突链分析」了解冲突情况。"),
+                        },
+                        CloseButtonText = Localization.T("好"),
+                    };
+                    await Ui.Dialogs.ShowAsync(dialog, XamlRoot);
+                }
+            }
+            finally
+            {
+                _applying = false;
+                if (sender is Control c) c.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {

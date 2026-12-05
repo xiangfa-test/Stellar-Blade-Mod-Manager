@@ -285,57 +285,63 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
 
     private async void ApplyUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (_pendingUpdate is not { IsNewer: true, Package: not null } update)
-        {
-            return;
-        }
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("更新到 ") + update.Tag,
-            Content = new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap,
-                Text = string.Format(Localization.T("将下载 {0}，校验 SHA256 后关闭管理器、覆盖程序文件并自动重启。"), update.Package.Name) + "\n" +
-                       Localization.T("模组库、设置和游戏目录都不会受影响；更新期间请不要强制结束进程。"),
-            },
-            PrimaryButtonText = Localization.T("下载并更新"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        ApplyUpdateButton.IsEnabled = false;
-        CheckUpdateButton.IsEnabled = false;
-        UpdateProgress.Visibility = Visibility.Visible;
-        UpdateProgress.IsIndeterminate = false;
-        UpdateProgress.Value = 0;
         try
         {
-            var progress = new Progress<double>(percent =>
+            if (_pendingUpdate is not { IsNewer: true, Package: not null } update)
             {
-                UpdateStatusText.Text = string.Format(Localization.T("下载中 {0}%…"), percent.ToString("0"));
-                UpdateProgress.Value = percent;
-            });
-            var staged = await AppUpdater.PrepareAsync(update, progress);
-            UpdateStatusText.Text = Localization.T("更新已下载，正在重启应用…");
-            UpdateProgress.IsIndeterminate = true;
-            AppUpdater.StartUpdater(staged);
-            await Task.Delay(600);
-            Application.Current.Exit();
+                return;
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("更新到 ") + update.Tag,
+                Content = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    Text = string.Format(Localization.T("将下载 {0}，校验 SHA256 后关闭管理器、覆盖程序文件并自动重启。"), update.Package.Name) + "\n" +
+                           Localization.T("模组库、设置和游戏目录都不会受影响；更新期间请不要强制结束进程。"),
+                },
+                PrimaryButtonText = Localization.T("下载并更新"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary)
+            {
+                return;
+            }
+
+            ApplyUpdateButton.IsEnabled = false;
+            CheckUpdateButton.IsEnabled = false;
+            UpdateProgress.Visibility = Visibility.Visible;
+            UpdateProgress.IsIndeterminate = false;
+            UpdateProgress.Value = 0;
+            try
+            {
+                var progress = new Progress<double>(percent =>
+                {
+                    UpdateStatusText.Text = string.Format(Localization.T("下载中 {0}%…"), percent.ToString("0"));
+                    UpdateProgress.Value = percent;
+                });
+                var staged = await AppUpdater.PrepareAsync(update, progress);
+                UpdateStatusText.Text = Localization.T("更新已下载，正在重启应用…");
+                UpdateProgress.IsIndeterminate = true;
+                AppUpdater.StartUpdater(staged);
+                await Task.Delay(600);
+                Application.Current.Exit();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("应用更新失败", ex);
+                UpdateStatusText.Text = Localization.T("更新失败:") + " " + ex.Message;
+                UpdateProgress.IsIndeterminate = false;
+                UpdateProgress.Visibility = Visibility.Collapsed;
+                ApplyUpdateButton.IsEnabled = true;
+                CheckUpdateButton.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("应用更新失败", ex);
-            UpdateStatusText.Text = Localization.T("更新失败:") + " " + ex.Message;
-            UpdateProgress.IsIndeterminate = false;
-            UpdateProgress.Visibility = Visibility.Collapsed;
-            ApplyUpdateButton.IsEnabled = true;
-            CheckUpdateButton.IsEnabled = true;
+            Log.Error("界面操作失败: ApplyUpdate_Click", ex);
         }
     }
 

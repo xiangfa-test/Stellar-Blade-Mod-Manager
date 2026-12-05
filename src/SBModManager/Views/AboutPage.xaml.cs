@@ -1,13 +1,21 @@
 using Microsoft.UI.Xaml.Controls;
+using SBModManager.Services;
 
 namespace SBModManager.Views;
 
-public sealed partial class AboutPage : Page
+public sealed partial class AboutPage : Page, ILanguageAwarePage
 {
     public AboutPage()
     {
         InitializeComponent();
+        RefreshDynamicText();
     }
 
-    private static string AssemblyVersion => typeof(AboutPage).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+    public void OnLanguageChanged() => RefreshDynamicText();
+
+    private void RefreshDynamicText()
+    {
+        VersionLine.Text = $"v{AppUpdater.CurrentVersion} · WinUI 3 · .NET 8 · Windows App SDK 1.8";
+        LibraryPathLine.Text = string.Format(Localization.T("模组库位置: {0}"), AppPaths.ModsRoot);
+    }
 }

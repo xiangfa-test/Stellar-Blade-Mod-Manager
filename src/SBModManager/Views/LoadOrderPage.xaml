@@ -70,7 +70,7 @@
                                 Grid.Column="0"
                                 VerticalAlignment="Center"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="{x:Bind PriorityText}" />
+                                Text="{x:Bind PriorityText, Mode=OneWay}" />
                             <StackPanel Grid.Column="1" Spacing="1">
                                 <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
                                 <TextBlock

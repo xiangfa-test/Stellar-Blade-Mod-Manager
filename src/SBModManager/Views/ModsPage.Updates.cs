@@ -57,7 +57,10 @@ public sealed partial class ModsPage
             foreach (var record in candidates)
             {
                 if (record.IgnoreUpdate) continue;
-                var info = await NexusService.CheckAsync(record, key, State.Config.NexusGameDomain);
+                var domain = string.IsNullOrWhiteSpace(record.NexusDomain)
+                    ? State.Config.NexusGameDomain
+                    : record.NexusDomain!;
+                var info = await NexusService.CheckAsync(record, key, domain);
                 if (info.HasUpdate) updates++;
                 if (!string.IsNullOrEmpty(info.Error)) errors++;
             }
@@ -98,8 +101,10 @@ public sealed partial class ModsPage
         SetBusy(true);
         try
         {
-            var info = await NexusService.CheckAsync(item.Record, State.Config.NexusApiKey ?? "",
-                State.Config.NexusGameDomain);
+            var domain = string.IsNullOrWhiteSpace(item.Record.NexusDomain)
+                ? State.Config.NexusGameDomain
+                : item.Record.NexusDomain!;
+            var info = await NexusService.CheckAsync(item.Record, State.Config.NexusApiKey ?? "", domain);
             if (!string.IsNullOrEmpty(info.Error))
             {
                 ShowMessage(InfoBarSeverity.Warning, Localization.T("检查更新失败"), info.Error);
@@ -165,7 +170,6 @@ public sealed partial class ModsPage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("冲突链分析"),
             Content = new ScrollViewer
             {
@@ -194,26 +198,40 @@ public sealed partial class ModsPage
             return;
         }
 
+        using var cts = new CancellationTokenSource();
+        var analysisDone = false;
         var progressDialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("资源级冲突分析"),
             Content = new TextBlock { Text = Localization.T("正在读取 pak 的 .utoc 资源清单…"), TextWrapping = TextWrapping.Wrap },
             CloseButtonText = Localization.T("取消"),
         };
-        UiTask.Safe(() => Ui.Dialogs.ShowAsync(progressDialog, XamlRoot));
+        progressDialog.CloseButtonClick += (_, _) => cts.Cancel();
+        progressDialog.Opened += (_, _) =>
+        {
+            if (analysisDone)
+            {
+                try { progressDialog.Hide(); } catch { /* ignore */ }
+            }
+        };
+        var progressTask = Ui.Dialogs.ShowAsync(progressDialog, XamlRoot);
 
-        var conflicts = await Task.Run(() => PakInspector.FindAssetConflicts(enabled));
+        List<AssetConflict> conflicts;
         try
         {
-            // The dialog is shown fire-and-forget behind the shared dialog gate, so it may not be
-            // open yet (or at all); Hide() throws in that case and must not abort the analysis.
-            progressDialog.Hide();
+            conflicts = await Task.Run(() => PakInspector.FindAssetConflicts(enabled), cts.Token);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // not open
+            return;
         }
+        finally
+        {
+            analysisDone = true;
+            try { progressDialog.Hide(); } catch { /* Opened will close it */ }
+            try { await progressTask; } catch { /* ignore */ }
+        }
+        if (cts.IsCancellationRequested) return;
 
         if (conflicts.Count == 0)
         {
@@ -260,7 +278,6 @@ public sealed partial class ModsPage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("资源级冲突分析"),
             Content = panel,
             PrimaryButtonText = Localization.T("复制结果"),
@@ -297,99 +314,118 @@ public sealed partial class ModsPage
 
     private async void UpdateMod_Click(object sender, RoutedEventArgs e)
     {
-        if (ModList.SelectedItem is not ModItem item) return;
-        var record = item.Record;
-        if (record.NexusModId is not > 0)
-        {
-            ShowMessage(InfoBarSeverity.Warning, Localization.T("无法更新"), Localization.T("这个模组没有 Nexus 模组 ID。"));
-            return;
-        }
-
-        var confirm = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("下载并更新"),
-            Content = string.Format(Localization.T("将从 Nexus 下载最新主文件并替换「{0}」。"), record.Name) + "\n" +
-                      Localization.T("标签、备注、加载顺序和启用状态会保留。"),
-            PrimaryButtonText = Localization.T("更新"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
-
-        SetBusy(true);
         try
         {
-            var progress = new Progress<string>(text => ShowMessage(InfoBarSeverity.Informational, Localization.T("更新中"), text));
-            var updated = await ModUpdater.UpdateAsync(record, State.Config.NexusApiKey ?? "",
-                State.Config.NexusApiKey, progress);
-            Reload();
-            ShowMessage(InfoBarSeverity.Success, Localization.T("更新完成"),
-                string.Format(Localization.T("「{0}」已更新到 {1}。"), updated.Name, updated.VersionLabel));
+            if (ModList.SelectedItem is not ModItem item) return;
+            var record = item.Record;
+            if (record.NexusModId is not > 0)
+            {
+                ShowMessage(InfoBarSeverity.Warning, Localization.T("无法更新"), Localization.T("这个模组没有 Nexus 模组 ID。"));
+                return;
+            }
+
+            var confirm = new ContentDialog
+            {
+                Title = Localization.T("下载并更新"),
+                Content = string.Format(Localization.T("将从 Nexus 下载最新主文件并替换「{0}」。"), record.Name) + "\n" +
+                          Localization.T("标签、备注、加载顺序和启用状态会保留。"),
+                PrimaryButtonText = Localization.T("更新"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
+
+            SetBusy(true);
+            try
+            {
+                var progress = new Progress<string>(text => ShowMessage(InfoBarSeverity.Informational, Localization.T("更新中"), text));
+                var updated = await ModUpdater.UpdateAsync(record, State.Config.NexusApiKey ?? "",
+                    State.Config.NexusApiKey, progress);
+                ShowMessage(InfoBarSeverity.Success, Localization.T("更新完成"),
+                    string.Format(Localization.T("「{0}」已更新到 {1}。"), updated.Name, updated.VersionLabel));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("模组更新失败", ex);
+                ShowMessage(InfoBarSeverity.Error, Localization.T("更新失败"), ex.Message);
+            }
+            finally
+            {
+                SetBusy(false);
+                Reload();
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("模组更新失败", ex);
-            ShowMessage(InfoBarSeverity.Error, Localization.T("更新失败"), ex.Message);
-        }
-        finally
-        {
-            SetBusy(false);
-            Reload();
+            Log.Error("界面操作失败: UpdateMod_Click", ex);
         }
     }
 
     private async void FillNexusVersions_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
-        {
-            ShowMessage(InfoBarSeverity.Warning, Localization.T("缺少 Nexus API Key"), Localization.T("请先在「设置」中填写 Nexus API Key。"));
-            return;
-        }
-
-        SetBusy(true);
         try
         {
-            var filled = await ModUpdater.FillVersionsAsync();
-            Reload();
-            ShowMessage(filled > 0 ? InfoBarSeverity.Success : InfoBarSeverity.Informational,
-                Localization.T("补全版本号"), filled > 0 ? string.Format(Localization.T("已补全 {0} 个模组的版本号。"), filled) : Localization.T("没有需要补全的版本号。"));
+            if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
+            {
+                ShowMessage(InfoBarSeverity.Warning, Localization.T("缺少 Nexus API Key"), Localization.T("请先在「设置」中填写 Nexus API Key。"));
+                return;
+            }
+
+            SetBusy(true);
+            try
+            {
+                var filled = await ModUpdater.FillVersionsAsync();
+                Reload();
+                ShowMessage(filled > 0 ? InfoBarSeverity.Success : InfoBarSeverity.Informational,
+                    Localization.T("补全版本号"), filled > 0 ? string.Format(Localization.T("已补全 {0} 个模组的版本号。"), filled) : Localization.T("没有需要补全的版本号。"));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("补全版本号失败", ex);
+                ShowMessage(InfoBarSeverity.Error, Localization.T("补全失败"), ex.Message);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("补全版本号失败", ex);
-            ShowMessage(InfoBarSeverity.Error, Localization.T("补全失败"), ex.Message);
-        }
-        finally
-        {
-            SetBusy(false);
+            Log.Error("界面操作失败: FillNexusVersions_Click", ex);
         }
     }
 
     private async void RenameNexusNames_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
-        {
-            ShowMessage(InfoBarSeverity.Warning, Localization.T("缺少 Nexus API Key"), Localization.T("请先在「设置」中填写 Nexus API Key。"));
-            return;
-        }
-
-        SetBusy(true);
         try
         {
-            var renamed = await ModUpdater.RenameGenericAsync();
-            Reload();
-            ShowMessage(renamed > 0 ? InfoBarSeverity.Success : InfoBarSeverity.Informational,
-                Localization.T("补全名称"), renamed > 0 ? string.Format(Localization.T("已从 N 网补全 {0} 个模组的名称。"), renamed) : Localization.T("没有需要补全的模组。"));
+            if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
+            {
+                ShowMessage(InfoBarSeverity.Warning, Localization.T("缺少 Nexus API Key"), Localization.T("请先在「设置」中填写 Nexus API Key。"));
+                return;
+            }
+
+            SetBusy(true);
+            try
+            {
+                var renamed = await ModUpdater.RenameGenericAsync();
+                Reload();
+                ShowMessage(renamed > 0 ? InfoBarSeverity.Success : InfoBarSeverity.Informational,
+                    Localization.T("补全名称"), renamed > 0 ? string.Format(Localization.T("已从 N 网补全 {0} 个模组的名称。"), renamed) : Localization.T("没有需要补全的模组。"));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("补全 N 网名称失败", ex);
+                ShowMessage(InfoBarSeverity.Error, Localization.T("补全失败"), ex.Message);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("补全 N 网名称失败", ex);
-            ShowMessage(InfoBarSeverity.Error, Localization.T("补全失败"), ex.Message);
-        }
-        finally
-        {
-            SetBusy(false);
+            Log.Error("界面操作失败: RenameNexusNames_Click", ex);
         }
     }
 

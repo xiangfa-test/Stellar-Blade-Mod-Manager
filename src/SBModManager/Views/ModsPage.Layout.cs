@@ -148,6 +148,7 @@ public sealed partial class ModsPage
     private void Filter_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressFilterRebuild) return;
+        if (sender is ComboBox cb && cb.SelectedIndex < 0) return;
         RebuildMods();
     }
 

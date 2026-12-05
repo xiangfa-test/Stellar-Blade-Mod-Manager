@@ -15,6 +15,7 @@ public sealed class ProfileItem
 public sealed partial class ProfilesPage : Page, ILanguageAwarePage
 {
     public ObservableCollection<ProfileItem> Profiles { get; } = new();
+    private bool _busy;
 
     public ProfilesPage()
     {
@@ -56,7 +57,6 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
         };
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("保存当前状态为方案"),
             Content = box,
             PrimaryButtonText = Localization.T("保存"),
@@ -86,32 +86,42 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
     {
         try
         {
-        if (sender is not Button { Tag: string id }) return;
-        var profile = Find(id);
-        if (profile is null) return;
+            if (_busy) return;
+            if (sender is not Button { Tag: string id }) return;
+            var profile = Find(id);
+            if (profile is null) return;
 
-        var confirm = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("应用方案"),
-            Content = string.Format(Localization.T("切换到「{0}」会停用不在该方案里的模组，并按方案顺序重新部署。"), profile.Name),
-            PrimaryButtonText = Localization.T("应用"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
+            var confirm = new ContentDialog
+            {
+                Title = Localization.T("应用方案"),
+                Content = string.Format(Localization.T("切换到「{0}」会停用不在该方案里的模组，并按方案顺序重新部署。"), profile.Name),
+                PrimaryButtonText = Localization.T("应用"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
 
-        StatusText.Text = Localization.T("正在应用方案…");
-        var progress = new Progress<string>(text => StatusText.Text = text);
-        var result = await Task.Run(() => ProfileStore.Apply(profile, progress));
-        if (result.Enabled < 0)
-        {
-            StatusText.Text = Localization.T("请先在设置里选择游戏目录。");
-            return;
-        }
+            _busy = true;
+            ProfileList.IsEnabled = false;
+            try
+            {
+                StatusText.Text = Localization.T("正在应用方案…");
+                var progress = new Progress<string>(text => StatusText.Text = text);
+                var result = await Task.Run(() => ProfileStore.Apply(profile, progress));
+                if (result.Enabled < 0)
+                {
+                    StatusText.Text = Localization.T("请先在设置里选择游戏目录。");
+                    return;
+                }
 
-        StatusText.Text = string.Format(Localization.T("方案「{0}」已应用：启用 {1} 个，失败 {2} 个。"), profile.Name, result.Enabled, result.Failed);
-        Reload();
+                Reload();
+                StatusText.Text = string.Format(Localization.T("方案「{0}」已应用：启用 {1} 个，失败 {2} 个。"), profile.Name, result.Enabled, result.Failed);
+            }
+            finally
+            {
+                _busy = false;
+                ProfileList.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {
@@ -123,27 +133,27 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
     {
         try
         {
-        if (sender is not Button { Tag: string id }) return;
-        var profile = Find(id);
-        if (profile is null) return;
+            if (_busy) return;
+            if (sender is not Button { Tag: string id }) return;
+            var profile = Find(id);
+            if (profile is null) return;
 
-        var box = new TextBox { Text = profile.Name };
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("重命名方案"),
-            Content = box,
-            PrimaryButtonText = Localization.T("保存"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            var box = new TextBox { Text = profile.Name };
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("重命名方案"),
+                Content = box,
+                PrimaryButtonText = Localization.T("保存"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
 
-        var name = box.Text.Trim();
-        if (name.Length == 0) return;
-        profile.Name = name;
-        ProfileStore.Save(profile);
-        Reload();
+            var name = box.Text.Trim();
+            if (name.Length == 0) return;
+            profile.Name = name;
+            ProfileStore.Save(profile);
+            Reload();
         }
         catch (Exception ex)
         {
@@ -155,23 +165,23 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
     {
         try
         {
-        if (sender is not Button { Tag: string id }) return;
-        var profile = Find(id);
-        if (profile is null) return;
+            if (_busy) return;
+            if (sender is not Button { Tag: string id }) return;
+            var profile = Find(id);
+            if (profile is null) return;
 
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("删除方案"),
-            Content = string.Format(Localization.T("确定删除「{0}」吗？只删除方案记录，不会改动已安装的模组。"), profile.Name),
-            PrimaryButtonText = Localization.T("删除"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Close,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("删除方案"),
+                Content = string.Format(Localization.T("确定删除「{0}」吗？只删除方案记录，不会改动已安装的模组。"), profile.Name),
+                PrimaryButtonText = Localization.T("删除"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
 
-        ProfileStore.Delete(id);
-        Reload();
+            ProfileStore.Delete(id);
+            Reload();
         }
         catch (Exception ex)
         {

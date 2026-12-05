@@ -20,7 +20,8 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     private static bool _shownDataDirNotice;
     private bool _suppressVersionChange;
     private bool _nxmHandled;
-    private DateTime _suppressToggleUntil;
+    private bool _rebuildingList;
+    private bool _drainingExternal;
     private static readonly Queue<string> PendingExternal = new();
     private static readonly object PendingLock = new();
 
@@ -192,9 +193,6 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
     private void RebuildMods()
     {
-        // Rebuilding the ItemsSource recycles ListView containers; a reused ToggleSwitch can
-        // raise Toggled with a stale DataContext and disable the wrong mod. Ignore these.
-        _suppressToggleUntil = DateTime.UtcNow.AddMilliseconds(800);
         var filter = SearchBox?.Text?.Trim() ?? "";
         var selectedId = (ModList.SelectedItem as ModItem)?.Record.Id;
 
@@ -226,13 +224,13 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                 continue;
             }
 
-            if (RoleFilter.SelectedItem is string role && !role.StartsWith("全部") &&
+            if (RoleFilter.SelectedIndex > 0 && RoleFilter.SelectedItem is string role && !role.StartsWith("全部") &&
                 !record.CnsCharacters.Contains(role, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (TypeFilter.SelectedItem is string outfitType && !outfitType.StartsWith("全部") &&
+            if (TypeFilter.SelectedIndex > 0 && TypeFilter.SelectedItem is string outfitType && !outfitType.StartsWith("全部") &&
                 !record.CnsOutfitTypes.Contains(outfitType, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
@@ -247,15 +245,25 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             rebuilt.Add(item);
         }
 
-        Mods.ReplaceAll(rebuilt);
-
-        if (selectedId is not null)
+        // Rebuilding the ItemsSource recycles ListView containers; a reused ToggleSwitch can
+        // raise Toggled synchronously with a stale DataContext. Suppress during the swap.
+        _rebuildingList = true;
+        try
         {
-            var again = Mods.FirstOrDefault(m => m.Record.Id == selectedId);
-            if (again is not null)
+            Mods.ReplaceAll(rebuilt);
+
+            if (selectedId is not null)
             {
-                ModList.SelectedItem = again;
+                var again = Mods.FirstOrDefault(m => m.Record.Id == selectedId);
+                if (again is not null)
+                {
+                    ModList.SelectedItem = again;
+                }
             }
+        }
+        finally
+        {
+            _rebuildingList = false;
         }
     }
 
@@ -350,7 +358,8 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             if (paths.Count == 0) return;
 
             SetBusy(true);
-            var result = ModImporter.ImportPakFiles(paths.ToList());
+            var list = paths.ToList();
+            var result = await Task.Run(() => ModImporter.ImportPakFiles(list));
             SetBusy(false);
             ApplyImportResult(result);
         }
@@ -370,7 +379,8 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             if (string.IsNullOrWhiteSpace(folder)) return;
 
             SetBusy(true);
-            var result = ModImporter.ImportDirectory(folder, Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar)), folder, move: false);
+            var folderName = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar));
+            var result = await Task.Run(() => ModImporter.ImportDirectory(folder, folderName, folder, move: false));
             SetBusy(false);
             ApplyImportResult(result);
         }
@@ -387,26 +397,34 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         SetBusy(true);
         var imported = 0;
         var errors = new List<string>();
-        foreach (var path in paths)
+        try
         {
-            var result = ArchiveService.IsPakPart(path) && !ArchiveService.IsArchive(path)
-                ? ModImporter.ImportPakFiles(new[] { path })
-                : await ModImporter.ImportArchiveAsync(path, ShowFomodDialogAsync);
-            if (result.Mod is not null)
+            foreach (var path in paths)
             {
-                CollectionInstaller.TagAsLocal(result.Mod);
-                imported++;
-            }
-            else
-            {
-                errors.Add($"{Path.GetFileName(path)}: {result.Error}");
+                var p = path;
+                var result = ArchiveService.IsPakPart(p) && !ArchiveService.IsArchive(p)
+                    ? await Task.Run(() => ModImporter.ImportPakFiles(new[] { p }))
+                    : await ModImporter.ImportArchiveAsync(p, ShowFomodDialogAsync);
+                if (result.Mod is not null)
+                {
+                    CollectionInstaller.TagAsLocal(result.Mod);
+                    imported++;
+                }
+                else
+                {
+                    errors.Add($"{Path.GetFileName(p)}: {result.Error}");
+                }
             }
         }
-        SetBusy(false);
-        Reload();
+        finally
+        {
+            SetBusy(false);
+            Reload();
+        }
         if (imported > 0)
         {
-            ShowMessage(InfoBarSeverity.Success, Localization.T("导入完成"), $"成功导入 {imported} 个模组。");
+            ShowMessage(InfoBarSeverity.Success, Localization.T("导入完成"),
+                string.Format(Localization.T("成功导入 {0} 个模组。"), imported));
         }
         if (errors.Count > 0)
         {
@@ -477,7 +495,6 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("FOMOD 安装选项"),
             Content = new ScrollViewer { MaxHeight = 480, Content = panel },
             PrimaryButtonText = Localization.T("安装"),
@@ -498,14 +515,16 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
     private void ApplyImportResult(ImportResult result)
     {
-        Reload();
         if (result.Mod is not null)
         {
             CollectionInstaller.TagAsLocal(result.Mod);
-            ShowMessage(InfoBarSeverity.Success, Localization.T("导入完成"), $"已导入「{result.Mod.Name}」（{Ui.ModTypeText.Of(result.Mod.Type)}）");
+            Reload();
+            ShowMessage(InfoBarSeverity.Success, Localization.T("导入完成"),
+                string.Format(Localization.T("已导入「{0}」（{1}）"), result.Mod.Name, Ui.ModTypeText.Of(result.Mod.Type)));
         }
         else
         {
+            Reload();
             ShowMessage(InfoBarSeverity.Error, Localization.T("导入失败"), result.Error ?? Localization.T("未知错误"));
         }
     }
@@ -524,10 +543,16 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         try
         {
-        if (DateTime.UtcNow < _suppressToggleUntil) return;
-        if (sender is not ToggleSwitch toggle || toggle.DataContext is not ModItem item) return;
-        if (item.Enabled == toggle.IsOn) return;
-        await SetModEnabledAsync(item, toggle.IsOn);
+            if (_rebuildingList) return;
+            if (sender is not ToggleSwitch toggle || toggle.DataContext is not ModItem item) return;
+            if (item.Enabled == toggle.IsOn) return;
+            await SetModEnabledAsync(item, toggle.IsOn);
+            if (toggle.DataContext == item && toggle.IsOn != item.Enabled)
+            {
+                _rebuildingList = true;
+                try { toggle.IsOn = item.Enabled; }
+                finally { _rebuildingList = false; }
+            }
         }
         catch (Exception ex)
         {
@@ -560,7 +585,6 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                         $"• {d.Missing}" + (string.IsNullOrWhiteSpace(d.Hint) ? "" : "\n    " + d.Hint));
                     var dependencyDialog = new ContentDialog
                     {
-                        XamlRoot = XamlRoot,
                         Title = blocking.Count > 0 ? Localization.T("缺少必要依赖") : Localization.T("依赖提示"),
                         Content = new ScrollViewer
                         {
@@ -584,7 +608,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     }
                 }
 
-                var result = ModActions.Enable(item.Record);
+                var result = await Task.Run(() => ModActions.Enable(item.Record));
                 if (!result.Success && result.Conflicts.Count > 0)
                 {
                     if (!await AskForceDeployAsync(item, result.Conflicts))
@@ -593,7 +617,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                         return;
                     }
 
-                    result = ModActions.Enable(item.Record, force: true);
+                    result = await Task.Run(() => ModActions.Enable(item.Record, force: true));
                 }
 
                 if (!result.Success)
@@ -609,13 +633,15 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                 }
 
                 item.Enabled = true;
-                ShowMessage(InfoBarSeverity.Success, Localization.T("已启用"), $"「{item.Name}」已部署到游戏目录。");
+                ShowMessage(InfoBarSeverity.Success, Localization.T("已启用"),
+                    string.Format(Localization.T("「{0}」已部署到游戏目录。"), item.Name));
             }
             else
             {
-                ModActions.Disable(item.Record);
+                await Task.Run(() => ModActions.Disable(item.Record));
                 item.Enabled = false;
-                ShowMessage(InfoBarSeverity.Success, Localization.T("已停用"), $"「{item.Name}」的文件已从游戏目录移除。");
+                ShowMessage(InfoBarSeverity.Success, Localization.T("已停用"),
+                    string.Format(Localization.T("「{0}」的文件已从游戏目录移除。"), item.Name));
             }
         }
         catch (Exception ex)
@@ -645,7 +671,6 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("文件冲突"),
             Content = new ScrollViewer
             {
@@ -671,36 +696,36 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         try
         {
-        if (!EnsureGame(out var gameDir)) return;
-        SetBusy(true);
-        var failed = new List<string>();
-        try
-        {
-            foreach (var item in Mods.Where(m => !m.Enabled).ToList())
+            if (!EnsureGame(out var gameDir)) return;
+            SetBusy(true);
+            var failed = new List<string>();
+            try
             {
-                var result = ModActions.Enable(item.Record);
-                if (result.Success)
+                foreach (var item in Mods.Where(m => !m.Enabled).ToList())
                 {
-                    item.Enabled = true;
-                }
-                else
-                {
-                    failed.Add(item.Name + (result.Conflicts.Count > 0
-                        ? Localization.T("（冲突）")
-                        : string.Format(Localization.T("（{0}）"), result.Error)));
+                    var result = await Task.Run(() => ModActions.Enable(item.Record));
+                    if (result.Success)
+                    {
+                        item.Enabled = true;
+                    }
+                    else
+                    {
+                        failed.Add(item.Name + (result.Conflicts.Count > 0
+                            ? Localization.T("（冲突）")
+                            : string.Format(Localization.T("（{0}）"), result.Error)));
+                    }
                 }
             }
-        }
-        finally
-        {
-            SetBusy(false);
-            UpdateStatus();
-        }
+            finally
+            {
+                SetBusy(false);
+                UpdateStatus();
+            }
 
-        ShowMessage(failed.Count == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
-            Localization.T("批量启用完成"),
-            failed.Count == 0 ? Localization.T("所有模组都已启用。") : Localization.T("部分模组未启用:") +
-                "\n" + string.Join(Environment.NewLine, failed.Take(8)));
+            ShowMessage(failed.Count == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
+                Localization.T("批量启用完成"),
+                failed.Count == 0 ? Localization.T("所有模组都已启用。") : Localization.T("部分模组未启用:") +
+                    "\n" + string.Join(Environment.NewLine, failed.Take(8)));
         }
         catch (Exception ex)
         {
@@ -708,16 +733,32 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         }
     }
 
-    private void DisableAll_Click(object sender, RoutedEventArgs e)
+    private async void DisableAll_Click(object sender, RoutedEventArgs e)
     {
-        foreach (var item in Mods.Where(m => m.Enabled).ToList())
+        try
         {
-            ModActions.Disable(item.Record);
-            item.Enabled = false;
+            SetBusy(true);
+            try
+            {
+                foreach (var item in Mods.Where(m => m.Enabled).ToList())
+                {
+                    await Task.Run(() => ModActions.Disable(item.Record));
+                    item.Enabled = false;
+                }
+            }
+            finally
+            {
+                SetBusy(false);
+                UpdateStatus();
+                UpdateDetails(ModList.SelectedItem as ModItem);
+            }
+            ShowMessage(InfoBarSeverity.Success, Localization.T("已全部停用"), Localization.T("所有由本工具部署的文件已从游戏目录移除。"));
         }
-        UpdateStatus();
-        UpdateDetails(ModList.SelectedItem as ModItem);
-        ShowMessage(InfoBarSeverity.Success, Localization.T("已全部停用"), Localization.T("所有由本工具部署的文件已从游戏目录移除。"));
+        catch (Exception ex)
+        {
+            ShowMessage(InfoBarSeverity.Error, Localization.T("操作失败"), ex.Message);
+            Log.Error("界面操作失败: DisableAll_Click", ex);
+        }
     }
 
     // ---------------------------------------------------------------- details
@@ -752,26 +793,37 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
     private async void DeleteMod_Click(object sender, RoutedEventArgs e)
     {
-        if (ModList.SelectedItem is not ModItem item) return;
-        var deleteMessage = string.Format(Localization.T("确定要从库中删除「{0}」吗？"), item.Name) +
-                            "\n" + Localization.T("如果它已启用，游戏中的文件也会一并移除。");
-        if (item.Record.Type == ModType.Ue4ssRuntime)
-        {
-            deleteMessage += "\n\n注意：这是 UE4SS 运行库，删除会把 ue4ss 文件夹和 dwmapi.dll 从 SB\\Binaries\\Win64 移除，" +
-                             "所有脚本类模组都会停止工作。";
-        }
-        if (!await ConfirmAsync(Localization.T("删除模组"), deleteMessage)) return;
-
         try
         {
-            ModActions.Delete(item.Record);
-            Reload();
-            ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
-                string.Format(Localization.T("「{0}」已从模组库删除。"), item.Name));
+            if (ModList.SelectedItem is not ModItem item) return;
+            var deleteMessage = string.Format(Localization.T("确定要从库中删除「{0}」吗？"), item.Name) +
+                                "\n" + Localization.T("如果它已启用，游戏中的文件也会一并移除。");
+            if (item.Record.Type == ModType.Ue4ssRuntime)
+            {
+                deleteMessage += "\n\n" + Localization.T("注意：这是 UE4SS 运行库，删除会把 ue4ss 文件夹和 dwmapi.dll 从 SB\\Binaries\\Win64 移除，所有脚本类模组都会停止工作。");
+            }
+            if (!await ConfirmAsync(Localization.T("删除模组"), deleteMessage)) return;
+
+            SetBusy(true);
+            try
+            {
+                await Task.Run(() => ModActions.Delete(item.Record));
+                Reload();
+                ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
+                    string.Format(Localization.T("「{0}」已从模组库删除。"), item.Name));
+            }
+            catch (Exception ex)
+            {
+                ShowMessage(InfoBarSeverity.Error, Localization.T("删除失败"), ex.Message);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
         catch (Exception ex)
         {
-            ShowMessage(InfoBarSeverity.Error, Localization.T("删除失败"), ex.Message);
+            Log.Error("界面操作失败: DeleteMod_Click", ex);
         }
     }
 
@@ -790,53 +842,79 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         {
             Text = item.Enabled ? Localization.T("停用") : Localization.T("启用"),
         };
-        toggle.Click += async (_, _) => await SetModEnabledAsync(item, !item.Enabled);
+        toggle.Click += async (_, _) =>
+        {
+            try { await SetModEnabledAsync(item, !item.Enabled); }
+            catch (Exception ex) { Log.Error("右键切换模组失败", ex); }
+        };
         flyout.Items.Add(toggle);
 
         flyout.Items.Add(new MenuFlyoutSeparator());
         var delete = new MenuFlyoutItem { Text = Localization.T("删除模组…") };
-        delete.Click += async (_, _) =>
+        delete.Click += (_, _) =>
         {
             ModList.SelectedItem = item;
             DeleteMod_Click(this, new RoutedEventArgs());
-            await Task.CompletedTask;
         };
         flyout.Items.Add(delete);
 
         flyout.ShowAt(ModList, e.GetPosition(ModList));
     }
 
-    private async void ExternalList_RightTapped(object sender, RightTappedRoutedEventArgs e)
+    private void ExternalList_RightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         try
         {
-        if ((e.OriginalSource as FrameworkElement)?.DataContext is not ExternalItem item) return;
-        var flyout = new MenuFlyout();
-        var open = new MenuFlyoutItem { Text = Localization.T("在资源管理器中显示") };
-        open.Click += (_, _) =>
-        {
-            var first = item.Files.FirstOrDefault();
-            if (first is not null)
+            if ((e.OriginalSource as FrameworkElement)?.DataContext is not ExternalItem item) return;
+            var flyout = new MenuFlyout();
+            var open = new MenuFlyoutItem { Text = Localization.T("在资源管理器中显示") };
+            open.Click += (_, _) =>
             {
-                System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{first}\"");
-            }
-        };
-        flyout.Items.Add(open);
+                try
+                {
+                    var first = item.Files.FirstOrDefault();
+                    if (first is not null)
+                    {
+                        System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{first}\"");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("打开资源管理器失败: " + ex.Message);
+                }
+            };
+            flyout.Items.Add(open);
 
-        var delete = new MenuFlyoutItem { Text = Localization.T("删除这些文件…") };
-        delete.Click += async (_, _) =>
-        {
-            if (!await ConfirmAsync(Localization.T("删除外部文件"),
-                string.Format(Localization.T("确定删除「{0}」下的 {1} 个文件吗？此操作不可撤销。"),
-                    item.Name, item.Mod.Files.Count))) return;
-            Deployer.DeleteExternal(item.Mod);
-            RebuildExternals();
-            ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
-                string.Format(Localization.T("「{0}」的外部文件已删除。"), item.Name));
-        };
-        flyout.Items.Add(delete);
+            var delete = new MenuFlyoutItem { Text = Localization.T("删除这些文件…") };
+            delete.Click += async (_, _) =>
+            {
+                try
+                {
+                    if (!await ConfirmAsync(Localization.T("删除外部文件"),
+                        string.Format(Localization.T("确定删除「{0}」下的 {1} 个文件吗？此操作不可撤销。"),
+                            item.Name, item.Mod.Files.Count))) return;
+                    SetBusy(true);
+                    try
+                    {
+                        await Task.Run(() => Deployer.DeleteExternal(item.Mod));
+                    }
+                    finally
+                    {
+                        SetBusy(false);
+                    }
+                    RebuildExternals();
+                    ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
+                        string.Format(Localization.T("「{0}」的外部文件已删除。"), item.Name));
+                }
+                catch (Exception ex)
+                {
+                    ShowMessage(InfoBarSeverity.Error, Localization.T("删除失败"), ex.Message);
+                    Log.Error("删除外部文件失败", ex);
+                }
+            };
+            flyout.Items.Add(delete);
 
-        flyout.ShowAt(ExternalList, e.GetPosition(ExternalList));
+            flyout.ShowAt(ExternalList, e.GetPosition(ExternalList));
         }
         catch (Exception ex)
         {
@@ -892,8 +970,17 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             else if (item is StorageFolder folder)
             {
                 SetBusy(true);
-                var result = ModImporter.ImportDirectory(folder.Path, folder.Name, folder.Path, move: false);
-                SetBusy(false);
+                ImportResult result;
+                try
+                {
+                    var path = folder.Path;
+                    var name = folder.Name;
+                    result = await Task.Run(() => ModImporter.ImportDirectory(path, name, path, move: false));
+                }
+                finally
+                {
+                    SetBusy(false);
+                }
                 ApplyImportResult(result);
             }
         }
@@ -941,19 +1028,49 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         }
     }
 
-    /// <summary>Drain queued external nxm requests (called when the page is loaded or re-activated).</summary>
+    /// <summary>Drain queued external nxm requests serially (called when the page is loaded or re-activated).</summary>
     public void HandlePendingExternal()
     {
-        if (!IsLoaded) return;
-        while (true)
+        if (!IsLoaded || _drainingExternal) return;
+        UiTask.Safe(DrainPendingExternalAsync);
+    }
+
+    private async Task DrainPendingExternalAsync()
+    {
+        if (_drainingExternal) return;
+        _drainingExternal = true;
+        try
         {
-            string url;
+            while (true)
+            {
+                string url;
+                lock (PendingLock)
+                {
+                    if (PendingExternal.Count == 0) return;
+                    url = PendingExternal.Dequeue();
+                }
+                try
+                {
+                    await HandleNxmAsync(url);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("处理外部 nxm 请求失败", ex);
+                }
+            }
+        }
+        finally
+        {
+            _drainingExternal = false;
+            bool hasMore;
             lock (PendingLock)
             {
-                if (PendingExternal.Count == 0) return;
-                url = PendingExternal.Dequeue();
+                hasMore = PendingExternal.Count > 0;
             }
-            UiTask.Safe(() => HandleNxmAsync(url));
+            if (hasMore && IsLoaded)
+            {
+                UiTask.Safe(DrainPendingExternalAsync);
+            }
         }
     }
 

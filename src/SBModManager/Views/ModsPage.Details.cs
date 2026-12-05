@@ -370,7 +370,6 @@ public sealed partial class ModsPage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("编辑标签 / 备注"),
             Content = new ScrollViewer { MaxHeight = 480, Content = panel },
             PrimaryButtonText = Localization.T("保存"),
@@ -402,68 +401,74 @@ public sealed partial class ModsPage
 
     private async void OpenGallery_Click(object sender, RoutedEventArgs e)
     {
-        if (ModList.SelectedItem is not ModItem item) return;
-        var previews = item.Record.PreviewImages.Count > 0
-            ? item.Record.PreviewImages
-            : (string.IsNullOrWhiteSpace(item.Record.PreviewImage) ? new List<string>() : new List<string> { item.Record.PreviewImage });
-        var paths = previews
-            .Select(rel => PathGuard.TryCombineUnderRoot(item.Record.ModDir, rel, out var full) ? full : null)
-            .Where(p => p is not null && File.Exists(p))
-            .Select(p => p!)
-            .ToList();
-        if (paths.Count == 0) return;
+        try
+        {
+            if (ModList.SelectedItem is not ModItem item) return;
+            var previews = item.Record.PreviewImages.Count > 0
+                ? item.Record.PreviewImages
+                : (string.IsNullOrWhiteSpace(item.Record.PreviewImage) ? new List<string>() : new List<string> { item.Record.PreviewImage });
+            var paths = previews
+                .Select(rel => PathGuard.TryCombineUnderRoot(item.Record.ModDir, rel, out var full) ? full : null)
+                .Where(p => p is not null && File.Exists(p))
+                .Select(p => p!)
+                .ToList();
+            if (paths.Count == 0) return;
 
-        var image = new Image
-        {
-            MaxHeight = 520,
-            Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform,
-        };
-        var caption = new TextBlock
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Style = ResourceStyle("CaptionTextBlockStyle"),
-        };
-        var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(image);
-        panel.Children.Add(caption);
+            var image = new Image
+            {
+                MaxHeight = 520,
+                Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform,
+            };
+            var caption = new TextBlock
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Style = ResourceStyle("CaptionTextBlockStyle"),
+            };
+            var panel = new StackPanel { Spacing = 8 };
+            panel.Children.Add(image);
+            panel.Children.Add(caption);
 
-        var index = 0;
-        void Show(int i)
-        {
-            index = (i + paths.Count) % paths.Count;
-            try
+            var index = 0;
+            void Show(int i)
             {
-                image.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(paths[index]));
+                index = (i + paths.Count) % paths.Count;
+                try
+                {
+                    image.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(paths[index]));
+                }
+                catch
+                {
+                    // ignore broken image
+                }
+                caption.Text = $"{index + 1} / {paths.Count}   {Path.GetFileName(paths[index])}";
             }
-            catch
+            Show(0);
+
+            var dialog = new ContentDialog
             {
-                // ignore broken image
-            }
-            caption.Text = $"{index + 1} / {paths.Count}   {Path.GetFileName(paths[index])}";
+                Title = item.Name,
+                Content = panel,
+                PrimaryButtonText = Localization.T("下一张"),
+                SecondaryButtonText = Localization.T("上一张"),
+                CloseButtonText = Localization.T("关闭"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            dialog.PrimaryButtonClick += (_, args) =>
+            {
+                Show(index + 1);
+                args.Cancel = true;
+            };
+            dialog.SecondaryButtonClick += (_, args) =>
+            {
+                Show(index - 1);
+                args.Cancel = true;
+            };
+            await Ui.Dialogs.ShowAsync(dialog, XamlRoot);
         }
-        Show(0);
-
-        var dialog = new ContentDialog
+        catch (Exception ex)
         {
-            XamlRoot = XamlRoot,
-            Title = item.Name,
-            Content = panel,
-            PrimaryButtonText = Localization.T("下一张"),
-            SecondaryButtonText = Localization.T("上一张"),
-            CloseButtonText = Localization.T("关闭"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        dialog.PrimaryButtonClick += (_, args) =>
-        {
-            Show(index + 1);
-            args.Cancel = true;
-        };
-        dialog.SecondaryButtonClick += (_, args) =>
-        {
-            Show(index - 1);
-            args.Cancel = true;
-        };
-        await Ui.Dialogs.ShowAsync(dialog, XamlRoot);
+            Log.Error("界面操作失败: OpenGallery_Click", ex);
+        }
     }
 
     private void DetailPreview_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)

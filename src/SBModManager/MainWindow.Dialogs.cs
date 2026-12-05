@@ -107,8 +107,8 @@ public sealed partial class MainWindow
 
         var dialog = new ContentDialog
         {
-                Title = Localization.T("记住窗口大小？"),
-            Content = $"下次启动时使用当前窗口大小（{size.Width} × {size.Height}）吗？\n\n" +
+            Title = Localization.T("记住窗口大小？"),
+            Content = string.Format(Localization.T("下次启动时使用当前窗口大小（{0} × {1}）吗？"), size.Width, size.Height) + "\n\n" +
                       Localization.T("选择「记住」后，之后每次调整窗口都会自动记住。") +
                       Localization.T("想反悔可到「设置 → 窗口 → 重置为默认大小」清除。"),
             PrimaryButtonText = Localization.T("记住"),
@@ -187,9 +187,12 @@ public sealed partial class MainWindow
                 var result = await Ui.Dialogs.ShowAsync(dialog, Content.XamlRoot);
                 if (result != ContentDialogResult.Primary) return;
 
-                Services.Ue4ssCompatFix.Apply(Services.AppServices.State.GameDir, out var message);
-                await Ui.Dialogs.InfoAsync(Content.XamlRoot, Localization.T("修复完成"),
-                    message + "\n\n" + Localization.T("已应用修复，请启动游戏确认；若仍无法启动，可试着把 dwmapi.dll 改名以排除 UE4SS。"));
+                var changed = Services.Ue4ssCompatFix.Apply(Services.AppServices.State.GameDir, out var message);
+                var title = changed > 0 ? Localization.T("修复完成") : Localization.T("修复未完成");
+                var body = changed > 0
+                    ? message + "\n\n" + Localization.T("已应用修复，请启动游戏确认；若仍无法启动，可试着把 dwmapi.dll 改名以排除 UE4SS。")
+                    : message;
+                await Ui.Dialogs.InfoAsync(Content.XamlRoot, title, body);
             }
             catch (Exception ex)
             {
@@ -213,7 +216,7 @@ public sealed partial class MainWindow
                 });
                 panel.Children.Add(new TextBlock
                 {
-                    Text = "以下内容仅针对已知可能的崩溃原因做初步评估，不能完全确定问题所在。",
+                    Text = Localization.T("以下内容仅针对已知可能的崩溃原因做初步评估，不能完全确定问题所在。"),
                     Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCautionBrush"],
                     TextWrapping = TextWrapping.Wrap,
                 });
@@ -242,13 +245,13 @@ public sealed partial class MainWindow
                 var result = await Ui.Dialogs.ShowAsync(dialog, Content.XamlRoot);
                 if (result == ContentDialogResult.Primary)
                 {
-                    var zip = Services.CrashExporter.Export(report);
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    var zip = await Task.Run(() => Services.CrashExporter.Export(report));
+                    using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
                         Path.GetDirectoryName(zip)!)
                     {
                         UseShellExecute = true,
                     });
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(zip)
+                    using var __ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(zip)
                     {
                         UseShellExecute = true,
                     });

@@ -141,7 +141,6 @@ public sealed partial class ModsPage
     {
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("Nexus 下载链接"),
             Content = new TextBlock
             {
@@ -160,58 +159,64 @@ public sealed partial class ModsPage
 
     private async void ImportCollection_Click(object sender, RoutedEventArgs e)
     {
-        var urlBox = new TextBox
-        {
-            PlaceholderText = "https://www.nexusmods.com/games/stellarblade/collections/n7zgom",
-            Text = await TryGetCollectionFromClipboardAsync(),
-        };
-        var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(new TextBlock
-        {
-            Text = Localization.T("粘贴 Nexus 合集链接（或只填 slug）。解析只读取公开信息，不会下载任何文件。"),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        panel.Children.Add(urlBox);
-        panel.Children.Add(new TextBlock
-        {
-            Text = Localization.T("下载模组需要 Nexus API Key；批量直链通常需要 Premium 账号，免费账号建议用「复制模组链接」逐个下载。"),
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = ResourceBrush("TextFillColorSecondaryBrush"),
-            Style = ResourceStyle("CaptionTextBlockStyle"),
-        });
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("从 Nexus 合集导入"),
-            Content = panel,
-            PrimaryButtonText = Localization.T("解析合集"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
-
-        var input = urlBox.Text.Trim();
-        if (input.Length == 0) return;
-
-        SetBusy(true);
-        NexusCollection collection;
         try
         {
-            collection = await NexusService.GetCollectionAsync(input, State.Config.NexusApiKey);
+            var urlBox = new TextBox
+            {
+                PlaceholderText = "https://www.nexusmods.com/games/stellarblade/collections/n7zgom",
+                Text = await TryGetCollectionFromClipboardAsync(),
+            };
+            var panel = new StackPanel { Spacing = 10 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = Localization.T("粘贴 Nexus 合集链接（或只填 slug）。解析只读取公开信息，不会下载任何文件。"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            panel.Children.Add(urlBox);
+            panel.Children.Add(new TextBlock
+            {
+                Text = Localization.T("下载模组需要 Nexus API Key；批量直链通常需要 Premium 账号，免费账号建议用「复制模组链接」逐个下载。"),
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = ResourceBrush("TextFillColorSecondaryBrush"),
+                Style = ResourceStyle("CaptionTextBlockStyle"),
+            });
+
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("从 Nexus 合集导入"),
+                Content = panel,
+                PrimaryButtonText = Localization.T("解析合集"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+
+            var input = urlBox.Text.Trim();
+            if (input.Length == 0) return;
+
+            SetBusy(true);
+            NexusCollection collection;
+            try
+            {
+                collection = await NexusService.GetCollectionAsync(input, State.Config.NexusApiKey);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("解析 Nexus 合集失败", ex);
+                ShowMessage(InfoBarSeverity.Error, Localization.T("合集解析失败"), ex.Message);
+                return;
+            }
+            finally
+            {
+                SetBusy(false);
+            }
+
+            await ShowCollectionAsync(collection);
         }
         catch (Exception ex)
         {
-            Log.Error("解析 Nexus 合集失败", ex);
-            ShowMessage(InfoBarSeverity.Error, Localization.T("合集解析失败"), ex.Message);
-            return;
+            Log.Error("界面操作失败: ImportCollection_Click", ex);
         }
-        finally
-        {
-            SetBusy(false);
-        }
-
-        await ShowCollectionAsync(collection);
     }
 
     private static async Task<string> TryGetCollectionFromClipboardAsync()
@@ -284,7 +289,6 @@ public sealed partial class ModsPage
 
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = Localization.T("合集信息"),
             Content = new ScrollViewer { MaxHeight = 380, Content = info },
             PrimaryButtonText = Localization.T("下载并导入"),
@@ -328,7 +332,6 @@ public sealed partial class ModsPage
         {
             var fallback = new ContentDialog
             {
-                XamlRoot = XamlRoot,
                 Title = Localization.T("需要 Nexus API Key"),
                 Content = new TextBlock
                 {
@@ -379,12 +382,19 @@ public sealed partial class ModsPage
 
         var progressDialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = string.Format(Localization.T("下载合集：{0}"), collection.Name),
             Content = stack,
             CloseButtonText = Localization.T("取消"),
         };
+        var workDone = false;
         progressDialog.CloseButtonClick += (_, _) => cts.Cancel();
+        progressDialog.Opened += (_, _) =>
+        {
+            if (workDone)
+            {
+                try { progressDialog.Hide(); } catch { /* ignore */ }
+            }
+        };
         var dialogTask = Ui.Dialogs.ShowAsync(progressDialog, XamlRoot);
 
         // Progress<T> is built on the UI thread, so its callbacks already run on the dispatcher.
@@ -395,26 +405,30 @@ public sealed partial class ModsPage
             detail.Text = string.IsNullOrWhiteSpace(p.Current) ? p.Status : p.Current + " · " + p.Status;
         });
 
-        CollectionInstallReport report;
+        CollectionInstallReport? report = null;
         try
         {
-            // The download/import loop lives in CollectionInstaller so this page and the
-            // Collections page cannot drift apart again.
             report = await CollectionInstaller.InstallAsync(
                 collection,
                 new CollectionInstallOptions(includeOptional, enableAfter, SkipInstalled: false),
                 progress,
                 cts.Token);
         }
+        catch (Exception ex)
+        {
+            Log.Error("合集下载异常", ex);
+            ShowMessage(InfoBarSeverity.Error, Localization.T("合集下载失败"), ex.Message);
+        }
         finally
         {
+            workDone = true;
             try
             {
                 progressDialog.Hide();
             }
             catch
             {
-                // already closed
+                // not open yet; Opened handler will close it immediately
             }
             try
             {
@@ -427,7 +441,7 @@ public sealed partial class ModsPage
         }
 
         Reload();
-        ShowCollectionResult(collection, report);
+        if (report is not null) ShowCollectionResult(collection, report);
     }
 
     /// <summary>InfoBar summary for a finished batch collection import.</summary>
