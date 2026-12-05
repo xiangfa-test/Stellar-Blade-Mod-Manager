@@ -33,10 +33,18 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     private const double MinDetailWidth = 260;
     private const double DefaultDetailWidth = 300;
 
+    private ModItem? _detailItem;
+    private long _loadedStateVersion = -1;
+    private bool _batchBusy;
+
+    static ModsPage()
+    {
+        Deployer.DeploymentChanged += InvalidateConflictCache;
+    }
+
     public ModsPage()
     {
         InitializeComponent();
-        Deployer.DeploymentChanged += InvalidateConflictCache;
         try
         {
             var saved = State.Config.ModsDetailWidth;
@@ -67,10 +75,15 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     UiTask.Safe(() => HandleNxmAsync(nxm));
                 }
             }
-            else if (!string.Equals(_loadedModsRoot, AppPaths.ModsRoot, StringComparison.OrdinalIgnoreCase))
+            else
             {
-                _loadedModsRoot = AppPaths.ModsRoot;
-                Reload();
+                if (!string.Equals(_loadedModsRoot, AppPaths.ModsRoot, StringComparison.OrdinalIgnoreCase) ||
+                    _loadedStateVersion != AppState.StateVersion)
+                {
+                    _loadedModsRoot = AppPaths.ModsRoot;
+                    Reload();
+                }
+                HandlePendingExternal();
             }
         };
     }
@@ -105,6 +118,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     private void Reload()
     {
         State.ReloadLibrary();
+        _loadedStateVersion = AppState.StateVersion;
         UpdateCnsFilters();
         RebuildMods();
         RebuildExternals();
@@ -140,40 +154,46 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     /// <summary>Conflict stats are expensive; reuse them until the game dir or the enabled mod set changes.</summary>
     private static ConflictReport GetConflictReport(string gameDir)
     {
-        lock (ConflictCacheLock)
-        {
-            var state = AppServices.State;
-            var enabledIds = state.Library
-                .Where(m => state.IsEnabled(m.Id))
-                .Select(m => m.Id)
-                .OrderBy(id => id, StringComparer.Ordinal)
-                .ToList();
+        // Compute enabledIds and BuildConflictReport OUTSIDE ConflictCacheLock so lock order
+        // never inverts with Deployer.StateSyncRoot -> DeploymentChanged -> ConflictCacheLock.
+        var state = AppServices.State;
+        var enabledIds = state.Library
+            .Where(m => state.IsEnabled(m.Id))
+            .Select(m => m.Id)
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
 
-            // Fewer than two enabled mods cannot share a target file, so skip the whole
-            // target/overlap computation (it walks every file of every mod).
-            if (enabledIds.Count < 2)
+        if (enabledIds.Count < 2)
+        {
+            lock (ConflictCacheLock)
             {
                 _conflictCache = null;
                 _conflictCacheGameDir = "";
                 _conflictCacheModsHash = 0;
-                return new ConflictReport();
             }
+            return new ConflictReport();
+        }
 
-            // Key on the enabled id set, not just the deployed count: enabling/disabling a mod
-            // changes who conflicts without changing how many mods are deployed.
-            var modsHash = HashModIds(enabledIds);
-            var fresh = _conflictCache is not null &&
-                        _conflictCacheGameDir == gameDir &&
-                        _conflictCacheModsHash == modsHash;
-            if (fresh) return _conflictCache!;
+        var modsHash = HashModIds(enabledIds);
+        lock (ConflictCacheLock)
+        {
+            if (_conflictCache is not null &&
+                _conflictCacheGameDir == gameDir &&
+                _conflictCacheModsHash == modsHash)
+            {
+                return _conflictCache;
+            }
+        }
 
-            var report = Deployer.BuildConflictReport(gameDir);
+        var report = Deployer.BuildConflictReport(gameDir);
+        lock (ConflictCacheLock)
+        {
             _conflictCache = report;
             _conflictCacheAt = DateTimeOffset.Now;
             _conflictCacheGameDir = gameDir;
             _conflictCacheModsHash = modsHash;
-            return report;
         }
+        return report;
     }
 
     /// <summary>Deterministic hash of the ordered mod ids (unlike string.GetHashCode it is not randomized).</summary>
@@ -265,14 +285,14 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             }
 
             if (RoleFilter.Visibility == Visibility.Visible &&
-                RoleFilter.SelectedIndex > 0 && RoleFilter.SelectedItem is string role && !role.StartsWith("全部") &&
+                RoleFilter.SelectedIndex > 0 && RoleFilter.SelectedItem is string role &&
                 !record.CnsCharacters.Contains(role, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
             }
 
             if (TypeFilter.Visibility == Visibility.Visible &&
-                TypeFilter.SelectedIndex > 0 && TypeFilter.SelectedItem is string outfitType && !outfitType.StartsWith("全部") &&
+                TypeFilter.SelectedIndex > 0 && TypeFilter.SelectedItem is string outfitType &&
                 !record.CnsOutfitTypes.Contains(outfitType, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
@@ -377,6 +397,10 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         BusyRing.IsActive = busy;
         ImportButton.IsEnabled = !busy;
+        if (BatchEnableButton is not null) BatchEnableButton.IsEnabled = !busy && ModList.SelectedItems.Count > 0;
+        if (BatchDisableButton is not null) BatchDisableButton.IsEnabled = !busy && ModList.SelectedItems.Count > 0;
+        if (BatchTagButton is not null) BatchTagButton.IsEnabled = !busy && ModList.SelectedItems.Count > 0;
+        if (BatchDeleteButton is not null) BatchDeleteButton.IsEnabled = !busy && ModList.SelectedItems.Count > 0;
     }
 
     private void ShowMessage(InfoBarSeverity severity, string title, string message)
@@ -507,7 +531,32 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     }
 
     /// <summary>Simple FOMOD option picker: radio for "exactly one", checkboxes for "any".</summary>
-    private async Task<IReadOnlyList<FomodPlugin>?> ShowFomodDialogAsync(FomodConfig config)
+    private Task<IReadOnlyList<FomodPlugin>?> ShowFomodDialogAsync(FomodConfig config)
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            return ShowFomodDialogOnUiAsync(config);
+        }
+
+        var tcs = new TaskCompletionSource<IReadOnlyList<FomodPlugin>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(async () =>
+        {
+            try
+            {
+                tcs.TrySetResult(await ShowFomodDialogOnUiAsync(config));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }))
+        {
+            tcs.TrySetResult(null);
+        }
+        return tcs.Task;
+    }
+
+    private async Task<IReadOnlyList<FomodPlugin>?> ShowFomodDialogOnUiAsync(FomodConfig config)
     {
         var panel = new StackPanel { Spacing = 10 };
         var radios = new List<(FomodGroup Group, RadioButton Button, FomodPlugin Plugin)>();
@@ -770,6 +819,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         try
         {
+            if (_batchBusy) return;
             if (!EnsureGame(out var gameDir)) return;
             var targets = Mods.Where(m => !m.Enabled).ToList();
             if (targets.Count == 0)
@@ -785,7 +835,9 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     return;
                 }
             }
+            if (_batchBusy) return;
 
+            _batchBusy = true;
             SetBusy(true);
             var failed = new List<string>();
             try
@@ -796,6 +848,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     if (result.Success)
                     {
                         item.Enabled = true;
+                        SyncSiblingEnabledStates(item);
                     }
                     else
                     {
@@ -807,8 +860,10 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
                 UpdateStatus();
+                UpdateDetails(_detailItem);
             }
 
             ShowMessage(failed.Count == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
@@ -822,10 +877,21 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         }
     }
 
+    private void SyncSiblingEnabledStates(ModItem item)
+    {
+        if (string.IsNullOrWhiteSpace(item.Record.GroupKey)) return;
+        foreach (var sibling in Mods.Where(m => m != item &&
+                     string.Equals(m.Record.GroupKey, item.Record.GroupKey, StringComparison.OrdinalIgnoreCase)))
+        {
+            sibling.Enabled = State.IsEnabled(sibling.Record.Id);
+        }
+    }
+
     private async void DisableAll_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            if (_batchBusy) return;
             var targets = Mods.Where(m => m.Enabled).ToList();
             if (targets.Count == 0)
             {
@@ -840,7 +906,9 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                     return;
                 }
             }
+            if (_batchBusy) return;
 
+            _batchBusy = true;
             SetBusy(true);
             try
             {
@@ -852,9 +920,10 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
                 UpdateStatus();
-                UpdateDetails(ModList.SelectedItem as ModItem);
+                UpdateDetails(_detailItem);
             }
             ShowMessage(InfoBarSeverity.Success, Localization.T("已全部停用"), Localization.T("所有由本工具部署的文件已从游戏目录移除。"));
         }
@@ -923,35 +992,44 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (ModList.SelectedItem is not ModItem item) return;
-            var deleteMessage = string.Format(Localization.T("确定要从库中删除「{0}」吗？"), item.Name) +
-                                "\n" + Localization.T("如果它已启用，游戏中的文件也会一并移除。");
-            if (item.Record.Type == ModType.Ue4ssRuntime)
-            {
-                deleteMessage += "\n\n" + Localization.T("注意：这是 UE4SS 运行库，删除会把 ue4ss 文件夹和 dwmapi.dll 从 SB\\Binaries\\Win64 移除，所有脚本类模组都会停止工作。");
-            }
-            if (!await ConfirmAsync(Localization.T("删除模组"), deleteMessage)) return;
-
-            SetBusy(true);
-            try
-            {
-                await Task.Run(() => ModActions.Delete(item.Record));
-                Reload();
-                ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
-                    string.Format(Localization.T("「{0}」已从模组库删除。"), item.Name));
-            }
-            catch (Exception ex)
-            {
-                ShowMessage(InfoBarSeverity.Error, Localization.T("删除失败"), ex.Message);
-            }
-            finally
-            {
-                SetBusy(false);
-            }
+            if (_detailItem is not ModItem item) return;
+            await DeleteModAsync(item);
         }
         catch (Exception ex)
         {
             Log.Error("界面操作失败: DeleteMod_Click", ex);
+        }
+    }
+
+    private async Task DeleteModAsync(ModItem item)
+    {
+        if (_batchBusy) return;
+        var deleteMessage = string.Format(Localization.T("确定要从库中删除「{0}」吗？"), item.Name) +
+                            "\n" + Localization.T("如果它已启用，游戏中的文件也会一并移除。");
+        if (item.Record.Type == ModType.Ue4ssRuntime)
+        {
+            deleteMessage += "\n\n" + Localization.T("注意：这是 UE4SS 运行库，删除会把 ue4ss 文件夹和 dwmapi.dll 从 SB\\Binaries\\Win64 移除，所有脚本类模组都会停止工作。");
+        }
+        if (!await ConfirmAsync(Localization.T("删除模组"), deleteMessage)) return;
+        if (_batchBusy) return;
+
+        _batchBusy = true;
+        SetBusy(true);
+        try
+        {
+            await Task.Run(() => ModActions.Delete(item.Record));
+            Reload();
+            ShowMessage(InfoBarSeverity.Success, Localization.T("已删除"),
+                string.Format(Localization.T("「{0}」已从模组库删除。"), item.Name));
+        }
+        catch (Exception ex)
+        {
+            ShowMessage(InfoBarSeverity.Error, Localization.T("删除失败"), ex.Message);
+        }
+        finally
+        {
+            _batchBusy = false;
+            SetBusy(false);
         }
     }
 
@@ -979,10 +1057,10 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
 
         flyout.Items.Add(new MenuFlyoutSeparator());
         var delete = new MenuFlyoutItem { Text = Localization.T("删除模组…") };
-        delete.Click += (_, _) =>
+        delete.Click += async (_, _) =>
         {
-            ModList.SelectedItem = item;
-            DeleteMod_Click(this, new RoutedEventArgs());
+            try { await DeleteModAsync(item); }
+            catch (Exception ex) { Log.Error("右键删除模组失败", ex); }
         };
         flyout.Items.Add(delete);
 

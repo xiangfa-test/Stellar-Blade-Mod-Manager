@@ -67,33 +67,46 @@ public static class ModActions
                     m.Id != record.Id && State.IsEnabled(m.Id) &&
                     string.Equals(m.GroupKey, record.GroupKey, StringComparison.OrdinalIgnoreCase)).ToList();
 
-            var siblingHasVanillaBackup = false;
+            HashSet<string>? siblingVanillaTargets = null;
             if (!force)
             {
-                var conflicts = Deployer.CheckConflicts(record, gameDir, siblings.Select(m => m.Id));
+                List<ModConflict> conflicts;
+                HashSet<string> newTargets;
+                try
+                {
+                    conflicts = Deployer.CheckConflicts(record, gameDir, siblings.Select(m => m.Id));
+                    newTargets = Deployer.ComputeTargets(record, gameDir)
+                        .Select(t => t.Target)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("冲突检查失败: " + record.Name, ex);
+                    return new EnableResult { Success = false, Error = ex.Message };
+                }
                 if (conflicts.Count > 0)
                 {
                     return new EnableResult { Success = false, Conflicts = conflicts, Error = "存在文件冲突。" };
                 }
 
-                // If a sibling previously backed up a vanilla file that the new version also targets,
-                // disabling the sibling will put the vanilla file back — allow the hand-over to overwrite
-                // that same path seamlessly without tripping an "external file" conflict.
-                var newTargets = Deployer.ComputeTargets(record, gameDir)
-                    .Select(t => t.Target)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                // Scope vanilla-backup bypass ONLY to the exact paths that a replaced sibling backed up,
+                // never forcing overwrites on unrelated mods that a sibling happened to displace.
                 foreach (var sibling in siblings)
                 {
-                    if (State.Deployed.Mods.TryGetValue(sibling.Id, out var dep) &&
-                        dep.Backups.Keys.Any(newTargets.Contains))
+                    if (State.Deployed.Mods.TryGetValue(sibling.Id, out var dep))
                     {
-                        siblingHasVanillaBackup = true;
-                        break;
+                        foreach (var target in dep.Backups.Keys.Where(newTargets.Contains))
+                        {
+                            (siblingVanillaTargets ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(target);
+                        }
                     }
-                    if (State.Deployed.VanillaBackups.Keys.Any(newTargets.Contains))
+                    foreach (var target in State.Deployed.VanillaBackups.Keys.Where(newTargets.Contains))
                     {
-                        siblingHasVanillaBackup = true;
-                        break;
+                        if (State.Deployed.Mods.TryGetValue(sibling.Id, out var sDep) &&
+                            sDep.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
+                        {
+                            (siblingVanillaTargets ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(target);
+                        }
                     }
                 }
             }
@@ -105,7 +118,7 @@ public static class ModActions
                 disabledSiblings.Add(sibling);
             }
 
-            var result = Deployer.Deploy(record, gameDir, force: force || siblingHasVanillaBackup);
+            var result = Deployer.Deploy(record, gameDir, force: force, allowOverwriteTargets: siblingVanillaTargets);
             if (!result.Success)
             {
                 RestoreSiblings(disabledSiblings, gameDir);
@@ -145,8 +158,12 @@ public static class ModActions
 
     public static void Delete(ModRecord record)
     {
-        Deployer.Undeploy(record.Id);
-        ModStore.Delete(record);
-        State.ReloadLibrary();
+        Deployer.ExecuteSerialized(() =>
+        {
+            Deployer.Undeploy(record.Id);
+            ModStore.Delete(record);
+            State.ReloadLibrary();
+            return true;
+        });
     }
 }

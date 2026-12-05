@@ -32,6 +32,9 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
     private NexusCollection? _collection;
     private bool _suppressRevision;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _parseCts;
+    private int _parseGeneration;
+    private bool _busy;
 
     public ObservableCollection<CollectionModRow> Mods { get; } = new();
     public ObservableCollection<InstalledCollectionRow> Installed { get; } = new();
@@ -148,6 +151,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async Task ParseAsync(string input, int? revision = null)
     {
+        if (_busy) return;
         input = (input ?? "").Trim();
         if (input.Length == 0)
         {
@@ -155,24 +159,39 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
             return;
         }
 
+        _parseCts?.Cancel();
+        _parseCts?.Dispose();
+        _parseCts = new CancellationTokenSource();
+        var ct = _parseCts.Token;
+        var gen = ++_parseGeneration;
+
         ParseButton.IsEnabled = false;
         StatusLine.Text = Localization.T("正在解析合集…");
         try
         {
-            var collection = await NexusService.GetCollectionAsync(input, State.Config.NexusApiKey, revision);
+            var collection = await NexusService.GetCollectionAsync(input, State.Config.NexusApiKey, revision, ct);
+            if (gen != _parseGeneration || ct.IsCancellationRequested) return;
             _collection = collection;
             ShowCollection(collection);
             RememberCollection(input);
             StatusLine.Text = string.Format(Localization.T("已解析「{0}」：{1} 个模组（rev {2}）。"), collection.Name, collection.Mods.Count, collection.RevisionNumber);
         }
+        catch (OperationCanceledException)
+        {
+            // superseded by a newer parse request
+        }
         catch (Exception ex)
         {
+            if (gen != _parseGeneration) return;
             Log.Error("解析合集失败", ex);
             StatusLine.Text = Localization.T("解析失败: ") + ex.Message;
         }
         finally
         {
-            ParseButton.IsEnabled = true;
+            if (gen == _parseGeneration && !_busy)
+            {
+                ParseButton.IsEnabled = true;
+            }
         }
     }
 
@@ -250,7 +269,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void RevisionBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressRevision || _collection is null) return;
+        if (_suppressRevision || _busy || Localization.IsApplying || _collection is null) return;
         if (RevisionBox.SelectedIndex < 0) return;
 
         var revisions = _collection.Revisions.Count > 0
@@ -274,7 +293,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (_collection is null) return;
+            if (_busy || _collection is null) return;
 
             if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
             {
@@ -302,6 +321,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
                 EnableAfterBox.IsChecked == true,
                 SkipInstalledBox.IsChecked == true);
 
+            _busy = true;
             _cts = new CancellationTokenSource();
             SetRunning(true);
             InstallProgress.Visibility = Visibility.Visible;
@@ -330,6 +350,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
             }
             finally
             {
+                _busy = false;
                 SetRunning(false);
                 _cts?.Dispose();
                 _cts = null;
@@ -357,6 +378,9 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
         IncludeOptionalBox.IsEnabled = !running && (_collection?.OptionalCount ?? 0) > 0;
         SkipInstalledBox.IsEnabled = !running;
         EnableAfterBox.IsEnabled = !running;
+        RevisionBox.IsEnabled = !running;
+        RecentList.IsEnabled = !running;
+        InstalledList.IsEnabled = !running;
     }
 
     private async Task ShowReportAsync(NexusCollection collection, CollectionInstallReport report)
@@ -459,7 +483,11 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
     }
 
     /// <summary>Re-render text this page built in code after a live language switch.</summary>
-    public void OnLanguageChanged() => RefreshInstalled();
+    public void OnLanguageChanged()
+    {
+        RefreshInstalled();
+        if (_collection is not null) ShowCollection(_collection);
+    }
 
     private void RefreshInstalled()
     {
@@ -527,6 +555,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void Recent_ItemClick(object sender, ItemClickEventArgs e)
     {
+        if (_busy) return;
         if (e.ClickedItem is not string value) return;
         UrlBox.Text = value;
         try
@@ -543,8 +572,11 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
     {
         try
         {
+            if (_busy) return;
             if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
-            if (sender is Button btn) btn.IsEnabled = false;
+            _busy = true;
+            SetRunning(true);
+            CancelButton.IsEnabled = false;
             try
             {
                 StatusLine.Text = Localization.T("正在启用合集…");
@@ -562,7 +594,8 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
             }
             finally
             {
-                if (sender is Button b) b.IsEnabled = true;
+                _busy = false;
+                SetRunning(false);
             }
         }
         catch (Exception ex)
@@ -576,8 +609,11 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
     {
         try
         {
+            if (_busy) return;
             if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
-            if (sender is Button btn) btn.IsEnabled = false;
+            _busy = true;
+            SetRunning(true);
+            CancelButton.IsEnabled = false;
             try
             {
                 StatusLine.Text = Localization.T("正在停用合集…");
@@ -589,7 +625,8 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
             }
             finally
             {
-                if (sender is Button b) b.IsEnabled = true;
+                _busy = false;
+                SetRunning(false);
             }
         }
         catch (Exception ex)

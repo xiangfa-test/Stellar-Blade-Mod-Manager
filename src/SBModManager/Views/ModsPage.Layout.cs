@@ -147,7 +147,7 @@ public sealed partial class ModsPage
 
     private void Filter_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded || _suppressFilterRebuild) return;
+        if (!IsLoaded || _suppressFilterRebuild || Localization.IsApplying) return;
         if (sender is ComboBox cb && cb.SelectedIndex < 0) return;
         RebuildMods();
     }
@@ -157,8 +157,8 @@ public sealed partial class ModsPage
         _suppressFilterRebuild = true;
         try
         {
-            var selectedRole = RoleFilter.SelectedItem as string;
-            var selectedType = TypeFilter.SelectedItem as string;
+            var selectedRole = RoleFilter.SelectedIndex > 0 ? RoleFilter.SelectedItem as string : null;
+            var selectedType = TypeFilter.SelectedIndex > 0 ? TypeFilter.SelectedItem as string : null;
 
             var roles = State.Library.SelectMany(r => r.CnsCharacters)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -169,14 +169,16 @@ public sealed partial class ModsPage
                 .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            RoleFilter.ItemsSource = new[] { "全部角色" }.Concat(roles).ToList();
-            TypeFilter.ItemsSource = new[] { "全部类型" }.Concat(types).ToList();
+            var allRolesLabel = Localization.T("全部角色");
+            var allTypesLabel = Localization.T("全部类型");
+            RoleFilter.ItemsSource = new[] { allRolesLabel }.Concat(roles).ToList();
+            TypeFilter.ItemsSource = new[] { allTypesLabel }.Concat(types).ToList();
             RoleFilter.SelectedItem = selectedRole is not null && roles.Contains(selectedRole, StringComparer.OrdinalIgnoreCase)
                 ? selectedRole
-                : "全部角色";
+                : allRolesLabel;
             TypeFilter.SelectedItem = selectedType is not null && types.Contains(selectedType, StringComparer.OrdinalIgnoreCase)
                 ? selectedType
-                : "全部类型";
+                : allTypesLabel;
             // Hide CNS-only dropdowns when the library contains no CNS outfits so the filter bar stays clean.
             RoleFilter.Visibility = roles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             TypeFilter.Visibility = types.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -221,8 +223,9 @@ public sealed partial class ModsPage
     private void DeleteAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         if (XamlRoot is null) return;
+        if (ModsView.Visibility != Visibility.Visible) return;
         var focused = FocusManager.GetFocusedElement(XamlRoot);
-        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return;
+        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox or TextBlock or RichTextBlock) return;
         if (IsMultiSelect)
         {
             if (ModList.SelectedItems.Count == 0) return;
@@ -230,7 +233,7 @@ public sealed partial class ModsPage
             BatchDelete_Click(this, new RoutedEventArgs());
             return;
         }
-        if (ModList.SelectedItem is not ViewModels.ModItem) return;
+        if (_detailItem is null) return;
         args.Handled = true;
         DeleteMod_Click(this, new RoutedEventArgs());
     }
@@ -246,6 +249,14 @@ public sealed partial class ModsPage
         var external = sender.SelectedItem is { } item && sender.Items.IndexOf(item) > 0;
         ModsView.Visibility = external ? Visibility.Collapsed : Visibility.Visible;
         ExternalView.Visibility = external ? Visibility.Visible : Visibility.Collapsed;
+        if (external && IsMultiSelect)
+        {
+            ExitMultiSelect();
+        }
+        if (BatchActionBar is not null && external)
+        {
+            BatchActionBar.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void OpenModsFolder_Click(object sender, RoutedEventArgs e)

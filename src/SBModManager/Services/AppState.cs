@@ -21,6 +21,17 @@ public sealed class AppState : IAppState
     /// <summary>Set when deployed.json could not be read due to I/O error; avoids overwriting it with an empty state.</summary>
     private volatile bool _deployedLoadFailedByIo;
 
+    /// <summary>True when deployed.json could not be loaded due to I/O error; destructive deploys are blocked.</summary>
+    public bool DeployedLoadFailed => _deployedLoadFailedByIo;
+
+    /// <summary>Preserves unreadable dpapi:... ciphertext across unrelated config saves.</summary>
+    private string? _preservedProtectedApiKey;
+
+    /// <summary>Monotonically increasing counter bumped whenever Library or GameDir changes.</summary>
+    private static long _stateVersion;
+    public static long StateVersion => Interlocked.Read(ref _stateVersion);
+    public static void BumpStateVersion() => Interlocked.Increment(ref _stateVersion);
+
     public string? GameDir
         => GameLocator.IsValidGameDir(Config.GameDir) ? Config.GameDir : null;
 
@@ -37,12 +48,18 @@ public sealed class AppState : IAppState
             {
                 var raw = FileSafe.ReadAllTextWithRetry(AppPaths.ConfigFile);
                 var loaded = JsonSerializer.Deserialize<AppConfig>(raw, JsonOptions) ?? new();
-                if (!string.IsNullOrWhiteSpace(loaded.NexusApiKey) &&
-                    !loaded.NexusApiKey.StartsWith("dpapi:", StringComparison.Ordinal))
+                var rawApiKey = loaded.NexusApiKey;
+                if (!string.IsNullOrWhiteSpace(rawApiKey) &&
+                    !rawApiKey.StartsWith("dpapi:", StringComparison.Ordinal))
                 {
                     upgradeKeyToDpapi = true;
                 }
-                loaded.NexusApiKey = CredentialProtector.Unprotect(loaded.NexusApiKey);
+                loaded.NexusApiKey = CredentialProtector.Unprotect(rawApiKey);
+                _preservedProtectedApiKey = CredentialProtector.LastUnprotectFailed &&
+                    !string.IsNullOrWhiteSpace(rawApiKey) &&
+                    rawApiKey.StartsWith("dpapi:", StringComparison.Ordinal)
+                    ? rawApiKey
+                    : null;
                 Config = loaded;
             }
             catch (JsonException ex)
@@ -97,6 +114,7 @@ public sealed class AppState : IAppState
         }
 
         ApplyConfiguredLibraryDir();
+        ModStore.CleanupStaleStaging();
 
         ReloadLibrary();
 
@@ -146,11 +164,20 @@ public sealed class AppState : IAppState
 
     private static void NormalizeDeployState(DeployState state)
     {
-        // Migrate legacy per-mod backups into the shared target-indexed VanillaBackups table so
-        // disabling the earliest overlapping mod never loses the original game file backup.
+        // Re-wrap all dictionaries with OrdinalIgnoreCase: System.Text.Json deserializes
+        // Dictionary<string, ...> with case-sensitive Ordinal comparer by default.
+        var normalizedMods = new Dictionary<string, DeployedMod>(StringComparer.OrdinalIgnoreCase);
         var merged = new Dictionary<string, string>(state.VanillaBackups, StringComparer.OrdinalIgnoreCase);
-        foreach (var mod in state.Mods.Values)
+        foreach (var (modId, mod) in state.Mods)
         {
+            mod.Backups = new Dictionary<string, string>(mod.Backups, StringComparer.OrdinalIgnoreCase);
+            mod.Displaced = new Dictionary<string, string>(mod.Displaced, StringComparer.OrdinalIgnoreCase);
+            mod.DisplacedSources = new Dictionary<string, string>(mod.DisplacedSources, StringComparer.OrdinalIgnoreCase);
+            mod.Sources = new Dictionary<string, string>(mod.Sources, StringComparer.OrdinalIgnoreCase);
+            normalizedMods[modId] = mod;
+
+            // Migrate legacy per-mod backups into the shared target-indexed VanillaBackups table so
+            // disabling the earliest overlapping mod never loses the original game file backup.
             foreach (var (target, backup) in mod.Backups)
             {
                 if (!string.IsNullOrWhiteSpace(target) && !string.IsNullOrWhiteSpace(backup))
@@ -159,6 +186,7 @@ public sealed class AppState : IAppState
                 }
             }
         }
+        state.Mods = normalizedMods;
         state.VanillaBackups = merged;
     }
 
@@ -181,36 +209,72 @@ public sealed class AppState : IAppState
         }
     }
 
-    public void ReloadLibrary() => Library = ModStore.LoadAll();
+    public void ReloadLibrary()
+    {
+        Library = ModStore.LoadAll();
+        BumpStateVersion();
+    }
 
     /// <summary>Serialises config/state writes: the UI thread and background jobs can both save.</summary>
     private static readonly object SaveLock = new();
 
     public void SaveConfig()
     {
-        lock (SaveLock)
+        try
         {
-            try
-            {
-                // Protect the Nexus API key only in the serialized payload, keeping in-memory plaintext intact.
-                var node = JsonSerializer.SerializeToNode(Config, JsonOptions) as JsonObject;
-                if (node is not null && !string.IsNullOrWhiteSpace(Config.NexusApiKey))
-                {
-                    node[nameof(AppConfig.NexusApiKey)] = CredentialProtector.Protect(Config.NexusApiKey);
-                }
-                var json = node is not null
-                    ? node.ToJsonString(JsonOptions)
-                    : JsonSerializer.Serialize(Config, JsonOptions);
-                FileSafe.WriteAllText(AppPaths.ConfigFile, json);
-            }
-            catch (Exception ex)
-            {
-                Log.Error("保存配置失败", ex);
-            }
+            SaveConfigOrThrow();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("保存配置失败", ex);
         }
     }
 
+    /// <summary>Transactional config save that propagates I/O failures to callers like library migration.</summary>
+    public void SaveConfigOrThrow()
+    {
+        lock (SaveLock)
+        {
+            // Protect the Nexus API key only in the serialized payload, keeping in-memory plaintext intact.
+            var node = JsonSerializer.SerializeToNode(Config, JsonOptions) as JsonObject;
+            if (node is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(Config.NexusApiKey))
+                {
+                    _preservedProtectedApiKey = null;
+                    node[nameof(AppConfig.NexusApiKey)] = CredentialProtector.Protect(Config.NexusApiKey);
+                }
+                else if (!string.IsNullOrWhiteSpace(_preservedProtectedApiKey))
+                {
+                    // Keep previously unreadable DPAPI ciphertext intact until user explicitly sets a new key.
+                    node[nameof(AppConfig.NexusApiKey)] = _preservedProtectedApiKey;
+                }
+            }
+            var json = node is not null
+                ? node.ToJsonString(JsonOptions)
+                : JsonSerializer.Serialize(Config, JsonOptions);
+            FileSafe.WriteAllText(AppPaths.ConfigFile, json);
+            BumpStateVersion();
+        }
+    }
+
+    /// <summary>Explicitly clear preserved DPAPI ciphertext when user intentionally clears the API key.</summary>
+    public void ClearPreservedApiKey() => _preservedProtectedApiKey = null;
+
     public void SaveDeployed()
+    {
+        try
+        {
+            SaveDeployedOrThrow();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("保存部署状态失败", ex);
+        }
+    }
+
+    /// <summary>Transactional deploy-state save that propagates I/O failures so journals are not discarded.</summary>
+    public void SaveDeployedOrThrow()
     {
         // Lock order is strictly StateSyncRoot -> SaveLock everywhere to prevent AB-BA deadlocks
         // while keeping snapshot serialization and disk writes in the exact same order.
@@ -220,18 +284,11 @@ public sealed class AppState : IAppState
             {
                 if (_deployedLoadFailedByIo)
                 {
-                    Log.Warn("跳过保存 deployed.json：启动时读取失败，为防止清空历史部署记录已拒绝覆写。");
-                    return;
+                    throw new IOException("启动时读取 deployed.json 失败，已拒绝覆写以防清空历史部署记录。");
                 }
-                try
-                {
-                    var json = JsonSerializer.Serialize(Deployed, JsonOptions);
-                    FileSafe.WriteAllText(AppPaths.StateFile, json);
-                }
-                catch (Exception ex)
-                {
-                    Log.Error("保存部署状态失败", ex);
-                }
+                var json = JsonSerializer.Serialize(Deployed, JsonOptions);
+                FileSafe.WriteAllText(AppPaths.StateFile, json);
+                BumpStateVersion();
             }
         }
     }

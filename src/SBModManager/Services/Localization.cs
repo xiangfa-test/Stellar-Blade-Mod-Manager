@@ -92,10 +92,28 @@ public static class Localization
     /// <summary>
     /// Translate every known string below <paramref name="root"/>. Failures are isolated per node.
     /// </summary>
+    [ThreadStatic]
+    private static int _applyDepth;
+
+    /// <summary>True while Localization.Apply is traversing the visual tree (e.g. refreshing ComboBox SelectionBoxItem).</summary>
+    public static bool IsApplying => _applyDepth > 0;
+
     public static void Apply(DependencyObject? root)
     {
         if (root is null) return;
+        _applyDepth++;
+        try
+        {
+            ApplyInternal(root);
+        }
+        finally
+        {
+            _applyDepth--;
+        }
+    }
 
+    private static void ApplyInternal(DependencyObject root)
+    {
         try
         {
             ApplyElement(root);
@@ -106,15 +124,21 @@ public static class Localization
         }
 
         // Do not walk into ControlTemplates whose internal TextBlocks use {TemplateBinding}
-        // for Title / Message / PlaceholderText / OnContent / OffContent — writing Text on
+        // for Title / Message / PlaceholderText / OnContent / OffContent / Text — writing Text on
         // those internal template parts permanently breaks TemplateBinding (causing empty InfoBars!).
         if (root is InfoBar infoBar)
         {
-            if (infoBar.ActionButton is { } actionBtn) Apply(actionBtn);
-            if (infoBar.Content is DependencyObject contentObj) Apply(contentObj);
+            if (infoBar.ActionButton is { } actionBtn) ApplyInternal(actionBtn);
+            if (infoBar.Content is DependencyObject contentObj) ApplyInternal(contentObj);
             return;
         }
-        if (root is TextBox or PasswordBox or AutoSuggestBox or ToggleSwitch)
+        if (root is TextBox or PasswordBox or AutoSuggestBox or ToggleSwitch or SelectorBarItem or ComboBox)
+        {
+            return;
+        }
+        // For string-content controls (Button, ToggleButton, HyperlinkButton, CheckBox, RadioButton, NavigationViewItem),
+        // ApplyElement already translated Content; descending into ContentPresenter risks clobbering TemplateBinding.
+        if (root is ContentControl cc && cc.Content is string)
         {
             return;
         }
@@ -142,7 +166,7 @@ public static class Localization
                 Log.Warn($"读取子元素失败（{root.GetType().Name}[{i}]）: {ex.GetType().Name} {ex.Message}");
                 continue;
             }
-            Apply(child);
+            ApplyInternal(child);
         }
     }
 
@@ -294,11 +318,22 @@ public static class Localization
                 SetIfChanged(radioText, TranslateProp(radio, "Content", radioText), v => radio.Content = v);
                 break;
 
+            case Microsoft.UI.Xaml.Controls.Primitives.ToggleButton toggleBtn when toggleBtn.Content is string toggleText:
+                SetIfChanged(toggleText, TranslateProp(toggleBtn, "Content", toggleText), v => toggleBtn.Content = v);
+                break;
+
             case ToggleSwitch toggle:
+                // Preserve explicitly empty OnContent="" / OffContent="" (e.g. compact row toggles in ModsPage).
                 var onText = T("开");
                 var offText = T("关");
-                if (!Equals(toggle.OnContent, onText)) toggle.OnContent = onText;
-                if (!Equals(toggle.OffContent, offText)) toggle.OffContent = offText;
+                if (toggle.OnContent is not string onCur || onCur.Length > 0)
+                {
+                    if (!Equals(toggle.OnContent, onText)) toggle.OnContent = onText;
+                }
+                if (toggle.OffContent is not string offCur || offCur.Length > 0)
+                {
+                    if (!Equals(toggle.OffContent, offText)) toggle.OffContent = offText;
+                }
                 break;
 
             case SelectorBarItem selectorItem when !string.IsNullOrEmpty(selectorItem.Text):
@@ -332,6 +367,10 @@ public static class Localization
                     {
                         var before = comboItem.Content as string;
                         ApplyElement(comboItem);
+                        if (comboItem.Content is DependencyObject comboContentObj)
+                        {
+                            ApplyInternal(comboContentObj);
+                        }
                         if (index == selectedIndex &&
                             !string.Equals(before, comboItem.Content as string, StringComparison.Ordinal))
                         {

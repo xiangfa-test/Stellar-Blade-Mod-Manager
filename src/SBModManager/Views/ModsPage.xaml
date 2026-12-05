@@ -300,40 +300,48 @@
                                         Toggled="ModToggle_Toggled" />
 
                                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
                                             <TextBlock
+                                                Grid.Column="0"
                                                 Style="{StaticResource BodyStrongTextBlockStyle}"
                                                 MaxLines="2"
-                                                Text="{x:Bind Name}"
+                                                Text="{x:Bind Name, Mode=OneWay}"
                                                 TextTrimming="CharacterEllipsis"
                                                 TextWrapping="Wrap" />
-                                            <Border Style="{StaticResource CompactPillBorderStyle}">
+                                            <Border
+                                                Grid.Column="1"
+                                                VerticalAlignment="Center"
+                                                Style="{StaticResource CompactPillBorderStyle}">
                                                 <TextBlock
                                                     FontSize="11"
                                                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                                    Text="{x:Bind TypeLabel}" />
+                                                    Text="{x:Bind TypeLabel, Mode=OneWay}" />
                                             </Border>
-                                        </StackPanel>
+                                        </Grid>
                                         <TextBlock
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind MetaSubtitle}"
+                                            Text="{x:Bind MetaSubtitle, Mode=OneWay}"
                                             TextTrimming="CharacterEllipsis" />
                                         <StackPanel Orientation="Horizontal" Spacing="10">
                                             <TextBlock
                                                 Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                 Style="{StaticResource CaptionTextBlockStyle}"
-                                                Text="{x:Bind TagsText}" />
+                                                Text="{x:Bind TagsText, Mode=OneWay}" />
                                             <TextBlock
                                                 Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                                                 Style="{StaticResource CaptionTextBlockStyle}"
-                                                Text="{x:Bind UpdateText}"
-                                                Visibility="{x:Bind UpdateVisibility}" />
+                                                Text="{x:Bind UpdateText, Mode=OneWay}"
+                                                Visibility="{x:Bind UpdateVisibility, Mode=OneWay}" />
                                             <TextBlock
                                                 Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                                                 Style="{StaticResource CaptionTextBlockStyle}"
-                                                Text="{x:Bind ConflictText}"
-                                                Visibility="{x:Bind ConflictVisibility}" />
+                                                Text="{x:Bind ConflictText, Mode=OneWay}"
+                                                Visibility="{x:Bind ConflictVisibility, Mode=OneWay}" />
                                         </StackPanel>
                                     </StackPanel>
 
@@ -562,7 +570,6 @@
                                     <Button Click="CheckOneUpdate_Click" Content="检查更新" />
                                     <Button
                                         x:Name="UpdateModButton"
-                                        Click="UpdateMod_Click"
                                         Content="更新"
                                         Style="{StaticResource AccentButtonStyle}"
                                         Visibility="Collapsed">

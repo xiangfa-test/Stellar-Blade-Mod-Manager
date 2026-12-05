@@ -19,7 +19,7 @@ public sealed partial class ModsPage
     {
         try
         {
-        if (ModList.SelectedItem is ModItem item)
+        if (_detailItem is ModItem item)
         {
             await CheckUpdateAsync(item);
         }
@@ -78,7 +78,9 @@ public sealed partial class ModsPage
 
         var updated = candidates
             .Where(r => r.UpdateAvailable && !r.IgnoreUpdate)
-            .Select(r => string.Format(Localization.T("「{0}」{1} → {2}"), r.Name, r.VersionLabel, r.LatestVersion))
+            .Select(r => string.Format(Localization.T("「{0}」{1} → {2}"), r.Name,
+                string.IsNullOrWhiteSpace(r.Version) ? Localization.T("未标注版本") : "v" + r.Version.TrimStart('v', 'V'),
+                r.LatestVersion))
             .Take(8)
             .ToList();
         var detailText = updates > 0
@@ -316,7 +318,7 @@ public sealed partial class ModsPage
     {
         try
         {
-            if (ModList.SelectedItem is not ModItem item) return;
+            if (_detailItem is not ModItem item) return;
             var record = item.Record;
             if (record.NexusModId is not > 0)
             {
@@ -342,7 +344,8 @@ public sealed partial class ModsPage
                 var updated = await ModUpdater.UpdateAsync(record, State.Config.NexusApiKey ?? "",
                     State.Config.NexusApiKey, progress);
                 ShowMessage(InfoBarSeverity.Success, Localization.T("更新完成"),
-                    string.Format(Localization.T("「{0}」已更新到 {1}。"), updated.Name, updated.VersionLabel));
+                    string.Format(Localization.T("「{0}」已更新到 {1}。"), updated.Name,
+                        string.IsNullOrWhiteSpace(updated.Version) ? Localization.T("未标注版本") : "v" + updated.Version.TrimStart('v', 'V')));
             }
             catch (Exception ex)
             {
@@ -431,9 +434,10 @@ public sealed partial class ModsPage
 
     private void IgnoreUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (ModList.SelectedItem is not ModItem item) return;
+        if (_detailItem is not ModItem item) return;
         item.Record.IgnoreUpdate = !item.Record.IgnoreUpdate;
         ModStore.Save(item.Record);
+        item.Refresh();
         UpdateDetails(item);
         ShowMessage(InfoBarSeverity.Informational, Localization.T("更新提示"),
             item.Record.IgnoreUpdate ? string.Format(Localization.T("已忽略「{0}」的更新提示。"), item.Name) : Localization.T("已恢复更新提示。"));

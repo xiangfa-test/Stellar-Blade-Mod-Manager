@@ -104,7 +104,7 @@ public sealed partial class ModsPage
     {
         if (XamlRoot is null) return;
         var focused = FocusManager.GetFocusedElement(XamlRoot);
-        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return;
+        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox or TextBlock or RichTextBlock) return;
         if (ModsView.Visibility != Visibility.Visible || Mods.Count == 0) return;
 
         EnterMultiSelect();
@@ -115,7 +115,10 @@ public sealed partial class ModsPage
 
     private void ExitMultiSelect_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (!IsMultiSelect) return;
+        if (!IsMultiSelect || XamlRoot is null) return;
+        if (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(XamlRoot).Count > 0) return;
+        var focused = FocusManager.GetFocusedElement(XamlRoot);
+        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return;
         ExitMultiSelect();
         args.Handled = true;
     }
@@ -154,6 +157,7 @@ public sealed partial class ModsPage
     {
         try
         {
+            if (_batchBusy) return;
             if (!EnsureGame(out _)) return;
             var targets = GetSelectedModItems().Where(m => !m.Enabled).ToList();
             if (targets.Count == 0)
@@ -169,7 +173,9 @@ public sealed partial class ModsPage
                     return;
                 }
             }
+            if (_batchBusy) return;
 
+            _batchBusy = true;
             SetBusy(true);
             var enabledCount = 0;
             var failed = new List<string>();
@@ -181,6 +187,7 @@ public sealed partial class ModsPage
                     if (result.Success)
                     {
                         item.Enabled = true;
+                        SyncSiblingEnabledStates(item);
                         enabledCount++;
                     }
                     else
@@ -193,9 +200,11 @@ public sealed partial class ModsPage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
                 UpdateStatus();
                 UpdateBatchBar();
+                UpdateDetails(_detailItem);
             }
 
             ShowMessage(failed.Count == 0 ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
@@ -215,6 +224,7 @@ public sealed partial class ModsPage
     {
         try
         {
+            if (_batchBusy) return;
             var targets = GetSelectedModItems().Where(m => m.Enabled).ToList();
             if (targets.Count == 0)
             {
@@ -229,7 +239,9 @@ public sealed partial class ModsPage
                     return;
                 }
             }
+            if (_batchBusy) return;
 
+            _batchBusy = true;
             SetBusy(true);
             try
             {
@@ -241,9 +253,11 @@ public sealed partial class ModsPage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
                 UpdateStatus();
                 UpdateBatchBar();
+                UpdateDetails(_detailItem);
             }
 
             ShowMessage(InfoBarSeverity.Success, Localization.T("批量停用完成"),
@@ -260,6 +274,7 @@ public sealed partial class ModsPage
     {
         try
         {
+            if (_batchBusy) return;
             var targets = GetSelectedModItems();
             if (targets.Count == 0) return;
 
@@ -296,7 +311,9 @@ public sealed partial class ModsPage
                 .ToList();
             if (tags.Count == 0) return;
 
+            if (_batchBusy) return;
             var remove = (modeBox.SelectedItem as ComboBoxItem)?.Tag as string == "remove";
+            _batchBusy = true;
             SetBusy(true);
             try
             {
@@ -329,6 +346,7 @@ public sealed partial class ModsPage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
             }
         }
@@ -343,13 +361,16 @@ public sealed partial class ModsPage
     {
         try
         {
+            if (_batchBusy) return;
             var targets = GetSelectedModItems();
             if (targets.Count == 0) return;
 
             var msg = string.Format(Localization.T("确定要从模组库中永久删除选中的 {0} 个模组吗？"), targets.Count) +
                       "\n" + Localization.T("其中已启用的模组也会一并从游戏目录移除。");
             if (!await ConfirmAsync(Localization.T("批量删除模组"), msg)) return;
+            if (_batchBusy) return;
 
+            _batchBusy = true;
             SetBusy(true);
             var deleted = 0;
             var errors = new List<string>();
@@ -380,6 +401,7 @@ public sealed partial class ModsPage
             }
             finally
             {
+                _batchBusy = false;
                 SetBusy(false);
             }
         }

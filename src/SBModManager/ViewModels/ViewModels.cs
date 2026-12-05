@@ -119,15 +119,19 @@ public sealed class ModItem : ObservableObject
 
     public string SourceText => string.IsNullOrWhiteSpace(Record.SourceName) ? "" : Record.SourceName;
 
-    public string VersionLabel => Record.VersionLabel;
+    public string VersionLabel => string.IsNullOrWhiteSpace(Record.Version)
+        ? Localization.T("未标注版本")
+        : Record.Version;
     public string TagsText => Record.Tags.Count == 0 ? "" : string.Join(" · ", Record.Tags);
     public string NotesText => Record.Notes;
-    public string UpdateText => Record.UpdateAvailable
+    public string UpdateText => Record.UpdateAvailable && !Record.IgnoreUpdate
         ? (string.IsNullOrWhiteSpace(Record.LatestVersion)
             ? Localization.T("有更新")
             : string.Format(Localization.T("有更新 → {0}"), Record.LatestVersion))
         : "";
-    public Visibility UpdateVisibility => Record.UpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility UpdateVisibility => Record.UpdateAvailable && !Record.IgnoreUpdate
+        ? Visibility.Visible
+        : Visibility.Collapsed;
 
     public int Priority => Record.Priority;
     public string PriorityText => $"#{Record.Priority}";

@@ -263,6 +263,9 @@ public static class CollectionInstaller
                 record.Notes = $"来自 Nexus 合集「{collection.Name}」(rev {collection.RevisionNumber})" +
                                Environment.NewLine + collection.PageUrl;
                 ModStore.Save(record);
+                // Refresh library immediately so subsequent mods in this collection get distinct priorities
+                // and dependency / same-group checks see mods just imported earlier in the loop.
+                state.ReloadLibrary();
 
                 if (enableAfter)
                 {

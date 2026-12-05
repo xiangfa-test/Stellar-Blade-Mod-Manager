@@ -36,8 +36,7 @@ public static class PakInspector
         foreach (var rel in mod.Files)
         {
             if (!rel.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)) continue;
-            var path = Path.Combine(mod.ModDir, rel);
-            if (!File.Exists(path)) continue;
+            if (!PathGuard.TryCombineUnderRoot(mod.ModDir, rel, out var path) || !File.Exists(path)) continue;
             foreach (var asset in ExtractAssetPaths(path))
             {
                 names.Add(asset);

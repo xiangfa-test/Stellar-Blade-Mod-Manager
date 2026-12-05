@@ -271,13 +271,22 @@ $target = $env:SBMM_UPD_TARGET
 $exe = $env:SBMM_UPD_EXE
 $cleanup = $env:SBMM_UPD_CLEANUP
 $logFile = Join-Path $target 'update-error.log'
+$fallbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'sbmm-update-error.log'
+
+function Write-UpdateLog($msg) {
+    try {
+        Add-Content -LiteralPath $logFile -Value $msg -ErrorAction Stop
+    } catch {
+        Add-Content -LiteralPath $fallbackLog -Value $msg -ErrorAction SilentlyContinue
+    }
+}
 
 $deadline = (Get-Date).AddSeconds(120)
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
     Start-Sleep -Milliseconds 300
 }
 if (Get-Process -Id $parent -ErrorAction SilentlyContinue) {
-    Add-Content -LiteralPath $logFile -Value ("update aborted: parent process still running at " + (Get-Date))
+    Write-UpdateLog ("update aborted: parent process still running at " + (Get-Date))
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     exit 1
 }
@@ -287,10 +296,12 @@ $backup = Join-Path ([System.IO.Path]::GetTempPath()) ("sbmm-rollback-" + [guid]
 $backedUp = $false
 try {
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
-    foreach ($core in @('SBModManager.exe', 'SBModManager.dll', 'SBModManager.runtimeconfig.json', 'SBModManager.deps.json', 'strings.json')) {
-        $p = Join-Path $target $core
-        if (Test-Path -LiteralPath $p) {
-            Copy-Item -LiteralPath $p -Destination $backup -Force
+    # Back up every top-level file/dir in $target that will be overwritten by $source (excluding user data).
+    Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
+        if ($_.Name -ieq 'SBMM-Data') { return }
+        $existing = Join-Path $target $_.Name
+        if (Test-Path -LiteralPath $existing) {
+            Copy-Item -LiteralPath $existing -Destination $backup -Recurse -Force
             $backedUp = $true
         }
     }
@@ -314,7 +325,7 @@ for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
 
 if ($ok) {
     if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
-    Start-Process -FilePath $exe
+    Start-Process -FilePath $exe -ErrorAction SilentlyContinue
     if ($cleanup -and (Test-Path -LiteralPath $cleanup)) {
         Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -322,12 +333,12 @@ if ($ok) {
     if ($backedUp -and (Test-Path -LiteralPath $backup)) {
         try {
             Get-ChildItem -LiteralPath $backup -Force | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
             }
         } catch {}
         Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Add-Content -LiteralPath $logFile -Value ("update failed at " + (Get-Date) + ": " + $lastErr)
+    Write-UpdateLog ("update failed at " + (Get-Date) + ": " + $lastErr)
     if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ErrorAction SilentlyContinue }
 }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
@@ -366,7 +377,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         psi.Environment["SBMM_UPD_TARGET"] = appDir;
         psi.Environment["SBMM_UPD_EXE"] = exePath;
         psi.Environment["SBMM_UPD_CLEANUP"] = cleanupRoot;
-        Process.Start(psi);
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动更新脚本进程。");
     }
 
     public static int CompareVersions(string left, string right)

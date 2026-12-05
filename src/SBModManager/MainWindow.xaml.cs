@@ -15,6 +15,7 @@ public sealed partial class MainWindow : Window
 {
     private bool _insetsApplied;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, object> _loadedHooked = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<FrameworkElement, string> _pageLanguage = new();
     private Storyboard? _backButtonStoryboard;
 
     public MainWindow()
@@ -48,7 +49,6 @@ public sealed partial class MainWindow : Window
 
         ApplyConfiguredTheme();
         ApplyTitleBarTheme();
-        AttachSizeMemory();
         ApplyDebugVisibility();
         RootGrid.ActualThemeChanged += (_, _) => ApplyTitleBarTheme();
         Activated += (_, _) => ApplyCaptionInsets();
@@ -62,19 +62,32 @@ public sealed partial class MainWindow : Window
             // icon is optional
         }
 
+        // Apply initial size (saved size if enabled, otherwise 86% of work area) BEFORE attaching
+        // AppWindow.Changed so startup MoveAndResize never overwrites saved dimensions or pops the prompt.
         try
         {
+            var cfg = Services.AppServices.State.Config;
             var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-            var width = Math.Min(1440, (int)(area.Width * 0.86));
-            var height = Math.Min(920, (int)(area.Height * 0.86));
-            var x = area.X + (area.Width - width) / 2;
-            var y = area.Y + (area.Height - height) / 2;
+            int width, height;
+            if (cfg.RememberWindowSize && cfg.WindowWidth >= 640 && cfg.WindowHeight >= 480)
+            {
+                width = Math.Min(area.Width, (int)cfg.WindowWidth);
+                height = Math.Min(area.Height, (int)cfg.WindowHeight);
+            }
+            else
+            {
+                width = Math.Min(1440, (int)(area.Width * 0.86));
+                height = Math.Min(920, (int)(area.Height * 0.86));
+            }
+            var x = area.X + Math.Max(0, (area.Width - width) / 2);
+            var y = area.Y + Math.Max(0, (area.Height - height) / 2);
             AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
         }
         catch
         {
             // resizing is best effort
         }
+        AttachSizeMemory();
 
         TryApplyBackdrop();
 
@@ -86,6 +99,23 @@ public sealed partial class MainWindow : Window
             // A freshly navigated page builds its visual tree after this event; hook Loaded once per cached instance.
             if (ContentFrame.Content is FrameworkElement page)
             {
+                var currentLang = Services.Localization.CurrentLanguage;
+                if (_pageLanguage.TryGetValue(page, out var renderedLang))
+                {
+                    if (!string.Equals(renderedLang, currentLang, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _pageLanguage.AddOrUpdate(page, currentLang);
+                        if (page is ILanguageAwarePage aware)
+                        {
+                            aware.OnLanguageChanged();
+                        }
+                    }
+                }
+                else
+                {
+                    _pageLanguage.AddOrUpdate(page, currentLang);
+                }
+
                 if (_loadedHooked.TryAdd(page, new object()))
                 {
                     page.Loaded += (_, _) => Services.Localization.Apply(page);
@@ -312,21 +342,6 @@ public sealed partial class MainWindow : Window
 
     private void AttachSizeMemory()
     {
-        var config = Services.AppServices.State.Config;
-        if (config.RememberWindowSize && config.WindowWidth >= 640 && config.WindowHeight >= 480)
-        {
-            try
-            {
-                AppWindow.Resize(new Windows.Graphics.SizeInt32(
-                    (int)config.WindowWidth, (int)config.WindowHeight));
-                _applyingSavedSize = true;
-            }
-            catch (Exception ex)
-            {
-                Services.Log.Warn("恢复窗口大小失败: " + ex.Message);
-            }
-        }
-
         AppWindow.Changed += (_, args) =>
         {
             if (!args.DidSizeChange) return;
@@ -393,9 +408,13 @@ public sealed partial class MainWindow : Window
 
         // Pages that format text in code cannot be repaired by re-applying the table (the
         // original Chinese is no longer present), so let them rebuild themselves first.
-        if (ContentFrame.Content is ILanguageAwarePage page)
+        if (ContentFrame.Content is FrameworkElement currentPage)
         {
-            page.OnLanguageChanged();
+            _pageLanguage.AddOrUpdate(currentPage, Services.Localization.CurrentLanguage);
+            if (currentPage is ILanguageAwarePage page)
+            {
+                page.OnLanguageChanged();
+            }
         }
         // RootGrid (not just NavView) so the custom title bar and the caption text are covered.
         Services.Localization.Apply(RootGrid);

@@ -156,22 +156,33 @@ public static class DeployJournal
                 return;
             }
 
-            if (string.Equals(entry.Kind, "redeploy", StringComparison.OrdinalIgnoreCase))
-            {
-                RecoverRedeploy(entry);
-                Complete();
-                return;
-            }
+            NormalizeEntry(entry);
 
-            if (string.Equals(entry.Kind, "undeploy", StringComparison.OrdinalIgnoreCase))
+            Deployer.ExecuteSerialized(() =>
             {
-                RecoverUndeploy(entry);
-                Complete();
-                return;
-            }
+                if (string.Equals(entry.Kind, "redeploy", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecoverRedeploy(entry);
+                    Complete();
+                    return true;
+                }
 
-            RecoverDeploy(entry);
-            Complete();
+                if (string.Equals(entry.Kind, "undeploy", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecoverUndeploy(entry);
+                    Complete();
+                    return true;
+                }
+
+                RecoverDeploy(entry);
+                Complete();
+                return true;
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Keep journal on transient I/O errors so the next startup can complete recovery.
+            Log.Warn("恢复部署日志遇 I/O 错误（已保留待下次重试）: " + ex.Message);
         }
         catch (Exception ex)
         {
@@ -180,73 +191,119 @@ public static class DeployJournal
         }
     }
 
+    private static void NormalizeEntry(Entry entry)
+    {
+        entry.Backups = new Dictionary<string, string>(entry.Backups ?? new(), StringComparer.OrdinalIgnoreCase);
+        entry.Displaced = new Dictionary<string, string>(entry.Displaced ?? new(), StringComparer.OrdinalIgnoreCase);
+        entry.DisplacedSources = new Dictionary<string, string>(entry.DisplacedSources ?? new(), StringComparer.OrdinalIgnoreCase);
+        entry.Sources = new Dictionary<string, string>(entry.Sources ?? new(), StringComparer.OrdinalIgnoreCase);
+    }
+
     private static void RecoverDeploy(Entry entry)
     {
         var state = AppServices.State;
-        var existing = (entry.Targets ?? new List<string>()).Where(File.Exists).ToList();
-        var missing = (entry.Targets?.Count ?? 0) - existing.Count;
+        var targets = entry.Targets ?? new List<string>();
+        var existing = targets.Where(File.Exists).ToList();
+        var missing = targets.Count - existing.Count;
 
-        if (existing.Count > 0 && state.Library.Any(m => m.Id == entry.ModId))
+        // If every target landed on disk and the library record still exists, adopt the completed deploy.
+        if (existing.Count > 0 && missing == 0 && state.Library.Any(m => m.Id == entry.ModId))
         {
-            lock (Deployer.StateSyncRoot)
+            if (!state.Deployed.Mods.TryGetValue(entry.ModId, out var deployed))
             {
-                if (!state.Deployed.Mods.TryGetValue(entry.ModId, out var deployed))
-                {
-                    deployed = new DeployedMod();
-                    state.Deployed.Mods[entry.ModId] = deployed;
-                }
-                foreach (var target in existing)
-                {
-                    if (!deployed.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
-                    {
-                        deployed.Files.Add(target);
-                    }
-                    if (entry.Sources is not null && entry.Sources.TryGetValue(target, out var src))
-                    {
-                        deployed.Sources[target] = src;
-                    }
-                }
-                foreach (var (target, backup) in entry.Backups ?? new Dictionary<string, string>())
-                {
-                    deployed.Backups.TryAdd(target, backup);
-                    state.Deployed.VanillaBackups.TryAdd(target, backup);
-                }
-                foreach (var (target, ownerId) in entry.Displaced ?? new Dictionary<string, string>())
-                {
-                    if (!existing.Contains(target, StringComparer.OrdinalIgnoreCase)) continue;
-                    deployed.Displaced[target] = ownerId;
-                    if (state.Deployed.Mods.TryGetValue(ownerId, out var ownerDeployment))
-                    {
-                        ownerDeployment.Files.RemoveAll(f => string.Equals(f, target, StringComparison.OrdinalIgnoreCase));
-                    }
-                    if (entry.DisplacedSources is not null && entry.DisplacedSources.TryGetValue(target, out var dSrc))
-                    {
-                        deployed.DisplacedSources[target] = dSrc;
-                    }
-                }
+                deployed = new DeployedMod();
+                state.Deployed.Mods[entry.ModId] = deployed;
             }
-            state.SaveDeployed();
-            Log.Warn($"检测到未完成的部署，已接管 {existing.Count} 个文件（{missing} 个未写入）: {entry.ModName}");
-        }
-        else if (existing.Count > 0)
-        {
-            // The mod record is gone; remove orphaned files and put back any original backups.
             foreach (var target in existing)
             {
-                try
+                if (!deployed.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
                 {
-                    if (!IsOwnedByOther(target, entry.ModId))
-                    {
-                        FileSafe.DeleteFileForce(target);
-                    }
+                    deployed.Files.Add(target);
                 }
-                catch (Exception ex)
+                if (entry.Sources.TryGetValue(target, out var src))
                 {
-                    Log.Warn($"清理残留文件失败 {target}: {ex.Message}");
+                    deployed.Sources[target] = src;
                 }
             }
-            RestoreBackupsFromJournal(entry);
-            Log.Warn($"检测到无主的部署残留，已清理 {existing.Count} 个文件: {entry.ModName}");
+            foreach (var (target, backup) in entry.Backups)
+            {
+                deployed.Backups.TryAdd(target, backup);
+                state.Deployed.VanillaBackups.TryAdd(target, backup);
+            }
+            foreach (var (target, ownerId) in entry.Displaced)
+            {
+                if (!existing.Contains(target, StringComparer.OrdinalIgnoreCase)) continue;
+                deployed.Displaced[target] = ownerId;
+                if (state.Deployed.Mods.TryGetValue(ownerId, out var ownerDeployment))
+                {
+                    ownerDeployment.Files.RemoveAll(f => string.Equals(f, target, StringComparison.OrdinalIgnoreCase));
+                }
+                if (entry.DisplacedSources.TryGetValue(target, out var dSrc))
+                {
+                    deployed.DisplacedSources[target] = dSrc;
+                }
+            }
+            if (state is AppState app) app.SaveDeployedOrThrow(); else state.SaveDeployed();
+            Log.Warn($"检测到未完成的部署，已接管 {existing.Count} 个文件: {entry.ModName}");
+            return;
+        }
+
+        // Partial/aborted deploy (including crash between delete and copy where existing.Count == 0)
+        // or missing library record: roll back partial files, restore displaced mods, and ALWAYS restore vanilla backups.
+        var removed = 0;
+        foreach (var target in existing)
+        {
+            try
+            {
+                if (!IsOwnedByOther(target, entry.ModId))
+                {
+                    FileSafe.DeleteFileForce(target);
+                    removed++;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"清理残留文件失败 {target}: {ex.Message}");
+            }
+        }
+
+        foreach (var (target, ownerId) in entry.Displaced)
+        {
+            try
+            {
+                if (!state.IsEnabled(ownerId)) continue;
+                string? source = null;
+                if (entry.DisplacedSources.TryGetValue(target, out var js) && File.Exists(js))
+                {
+                    source = js;
+                }
+                else if (state.Deployed.Mods.TryGetValue(ownerId, out var ownerNow) &&
+                         ownerNow.Sources.TryGetValue(target, out var os) && File.Exists(os))
+                {
+                    source = os;
+                }
+                if (string.IsNullOrEmpty(source)) continue;
+                var dir = Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                FileSafe.ClearReadOnly(target);
+                File.Copy(source, target, overwrite: true);
+                if (state.Deployed.Mods.TryGetValue(ownerId, out var owner) &&
+                    !owner.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
+                {
+                    owner.Files.Add(target);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"回滚被覆盖模组文件失败 {target}: {ex.Message}");
+            }
+        }
+
+        var restored = RestoreBackupsFromJournal(entry);
+        if (removed > 0 || restored > 0)
+        {
+            if (state is AppState app) app.SaveDeployedOrThrow(); else state.SaveDeployed();
+            Log.Warn($"检测到中断的部署，已清理 {removed} 个残留文件、恢复 {restored} 个原文件: {entry.ModName}");
         }
     }
 
@@ -330,7 +387,7 @@ public static class DeployJournal
         }
 
         var restored = RestoreBackupsFromJournal(entry);
-        state.SaveDeployed();
+        if (state is AppState app) app.SaveDeployedOrThrow(); else state.SaveDeployed();
 
         Log.Warn($"检测到未完成的停用，已清理 {removed} 个文件、恢复 {restored} 个原文件、还原 {restoredDisplaced} 个模组文件: {entry.ModName}");
     }
@@ -341,14 +398,33 @@ public static class DeployJournal
         var gameDir = !string.IsNullOrWhiteSpace(entry.GameDir) ? entry.GameDir : state.GameDir;
         if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir)) return;
 
+        var pending = (entry.PendingModIds ?? new List<string>()).ToList();
         var restored = 0;
-        foreach (var modId in entry.PendingModIds ?? new List<string>())
+        for (var i = 0; i < pending.Count; i++)
         {
-            if (state.IsEnabled(modId)) continue;
+            var modId = pending[i];
             var mod = state.Library.FirstOrDefault(m => m.Id == modId);
             if (mod is null) continue;
-            var res = Deployer.Deploy(mod, gameDir, force: true);
-            if (res.Success) restored++;
+
+            // Even if deployed.json still marks modId enabled (killed mid-undeploy), verify its
+            // files actually exist on disk and redeploy when any file is missing.
+            var needsDeploy = !state.IsEnabled(modId);
+            if (!needsDeploy && state.Deployed.Mods.TryGetValue(modId, out var existingDep))
+            {
+                needsDeploy = existingDep.Files.Count == 0 || existingDep.Files.Any(f => !File.Exists(f));
+            }
+            if (!needsDeploy) continue;
+
+            // Use DeployForRecovery (writeJournal: false) so we never clobber the active redeploy journal.
+            var res = Deployer.DeployForRecovery(mod, gameDir);
+            if (res.Success)
+            {
+                restored++;
+                if (i + 1 < pending.Count)
+                {
+                    BeginRedeploy(gameDir, pending.Skip(i + 1));
+                }
+            }
         }
         Log.Warn($"检测到未完成的重建部署，已恢复 {restored} 个模组");
     }

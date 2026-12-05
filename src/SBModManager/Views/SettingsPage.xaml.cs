@@ -33,6 +33,10 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
 
             HardLinkToggle.IsOn = State.Config.UseHardLinks;
             NexusKeyBox.Password = State.Config.NexusApiKey ?? "";
+            if (CredentialProtector.LastUnprotectFailed && string.IsNullOrEmpty(State.Config.NexusApiKey))
+            {
+                NexusKeyBox.PlaceholderText = Localization.T("已保存的 API Key 无法解密，请重新输入并保存");
+            }
             ElevateToggle.IsOn = State.Config.ElevateOnStartup;
             NxmToggle.IsOn = State.Config.HandleNxmLinks;
             LaunchModeBox.SelectedIndex = State.Config.LaunchMode == "direct" ? 1 : 0;
@@ -363,6 +367,10 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
         State.Config.NexusApiKey = string.IsNullOrWhiteSpace(NexusKeyBox.Password)
             ? null
             : NexusKeyBox.Password.Trim();
+        if (State.Config.NexusApiKey is null && State is AppState app)
+        {
+            app.ClearPreservedApiKey();
+        }
         State.SaveConfig();
         ShowInfo(Localization.T("已保存"), State.Config.NexusApiKey is null
             ? Localization.T("已清除 Nexus API Key。")

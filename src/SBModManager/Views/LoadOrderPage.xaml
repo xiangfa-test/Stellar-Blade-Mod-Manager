@@ -40,11 +40,11 @@
                 Click="Apply_Click"
                 Content="应用顺序并重建部署"
                 Style="{StaticResource AccentButtonStyle}" />
-            <Button Click="Top_Click" Content="置顶" />
-            <Button Click="Up_Click" Content="上移" />
-            <Button Click="Down_Click" Content="下移" />
-            <Button Click="Bottom_Click" Content="置底" />
-            <Button Click="Refresh_Click" Content="刷新" />
+            <Button x:Name="TopButton" Click="Top_Click" Content="置顶" />
+            <Button x:Name="UpButton" Click="Up_Click" Content="上移" />
+            <Button x:Name="DownButton" Click="Down_Click" Content="下移" />
+            <Button x:Name="BottomButton" Click="Bottom_Click" Content="置底" />
+            <Button x:Name="RefreshButton" Click="Refresh_Click" Content="刷新" />
             <TextBlock
                 x:Name="StatusText"
                 VerticalAlignment="Center"

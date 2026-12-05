@@ -18,7 +18,7 @@ public sealed partial class ModsPage
     {
         try
         {
-        if (ModList.SelectedItem is not ModItem item) return;
+        if (_detailItem is not ModItem item) return;
         var url = item.Record.NexusPageUrl;
         if (string.IsNullOrWhiteSpace(url)) return;
         await Ui.SafeUri.LaunchHttpAsync(url);

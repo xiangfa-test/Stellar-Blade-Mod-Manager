@@ -46,6 +46,15 @@ public static class Ue4ssConfig
         var modsDir = Path.Combine(gameDir, "SB", "Binaries", "Win64", "ue4ss", "Mods");
         if (!Directory.Exists(modsDir)) return;
 
+        foreach (var name in ModNamesFromPaths(deployedFiles))
+        {
+            SetEntry(modsDir, name, enabled);
+        }
+    }
+
+    /// <summary>Extract UE4SS mod folder names referenced by deployed paths.</summary>
+    public static HashSet<string> ModNamesFromPaths(IEnumerable<string> deployedFiles)
+    {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in deployedFiles)
         {
@@ -57,9 +66,17 @@ public static class Ue4ssConfig
                 names.Add(name);
             }
         }
-        foreach (var name in names)
+        return names;
+    }
+
+    /// <summary>Disable only the specified UE4SS mod folder names (excluding any still claimed by other mods).</summary>
+    public static void DisableNames(IEnumerable<string> modNames, string gameDir)
+    {
+        var modsDir = Path.Combine(gameDir, "SB", "Binaries", "Win64", "ue4ss", "Mods");
+        if (!Directory.Exists(modsDir)) return;
+        foreach (var name in modNames.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            SetEntry(modsDir, name, enabled);
+            SetEntry(modsDir, name, enabled: false);
         }
     }
 
@@ -90,12 +107,22 @@ public static class Ue4ssConfig
     private static void SetEntry(string modsDir, string modName, bool enabled)
     {
         var jsonPath = Path.Combine(modsDir, "mods.json");
+        var txtPath = Path.Combine(modsDir, "mods.txt");
+        // Avoid creating a single-entry mods.json on installs that only use mods.txt,
+        // because UE4SS 3.x prioritizes mods.json and would disable built-in mods listed in mods.txt.
+        if (!File.Exists(jsonPath) && File.Exists(txtPath))
+        {
+            UpdateModsTxt(modsDir, modName, enabled);
+            return;
+        }
         try
         {
             JsonArray array;
+            string? existingJson = null;
             if (File.Exists(jsonPath))
             {
-                var parsed = JsonNode.Parse(FileSafe.ReadAllTextWithRetry(jsonPath), documentOptions: JsonOptions);
+                existingJson = FileSafe.ReadAllTextWithRetry(jsonPath);
+                var parsed = JsonNode.Parse(existingJson, documentOptions: JsonOptions);
                 if (parsed is not JsonArray parsedArray)
                 {
                     Log.Warn("UE4SS mods.json 根节点不是 JSON 数组，跳过覆盖: " + jsonPath);
@@ -142,7 +169,7 @@ public static class Ue4ssConfig
             }
 
             var json = array.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            if (!File.Exists(jsonPath) || File.ReadAllText(jsonPath) != json)
+            if (existingJson is null || !string.Equals(existingJson, json, StringComparison.Ordinal))
             {
                 FileSafe.WriteAllText(jsonPath, json);
             }
@@ -164,7 +191,14 @@ public static class Ue4ssConfig
         {
             if (!File.Exists(txtPath)) return;
 
-            var lines = File.ReadAllLines(txtPath).ToList();
+            var lines = FileSafe.ReadAllTextWithRetry(txtPath)
+                .Replace("\r\n", "\n")
+                .Split('\n')
+                .ToList();
+            if (lines.Count > 0 && lines[^1].Length == 0)
+            {
+                lines.RemoveAt(lines.Count - 1);
+            }
             var flag = enabled ? "1" : "0";
             var found = false;
             var changed = false;

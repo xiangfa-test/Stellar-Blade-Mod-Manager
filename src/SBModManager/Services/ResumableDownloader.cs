@@ -31,9 +31,28 @@ public static class ResumableDownloader
 
     public static void CleanupArtifacts(string targetPath)
     {
-        TryDelete(targetPath);
-        TryDelete(targetPath + ".part");
-        TryDelete(targetPath + ".meta");
+        try
+        {
+            var fullTarget = Path.GetFullPath(targetPath);
+            var gate = PathLocks.GetOrAdd(fullTarget, _ => new SemaphoreSlim(1, 1));
+            if (!gate.Wait(TimeSpan.FromSeconds(5))) return;
+            try
+            {
+                TryDelete(fullTarget);
+                TryDelete(fullTarget + ".part");
+                TryDelete(fullTarget + ".meta");
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        catch
+        {
+            TryDelete(targetPath);
+            TryDelete(targetPath + ".part");
+            TryDelete(targetPath + ".meta");
+        }
     }
 
     public static async Task DownloadAsync(string url, string targetPath, IProgress<double>? progress = null,
@@ -95,6 +114,7 @@ public static class ResumableDownloader
         WriteMeta(metaPath, meta);
 
         var restartedFrom416 = false;
+        var downloadCompleted = false;
         Exception? lastError = null;
         for (var attempt = 1; attempt <= 3; attempt++)
         {
@@ -106,8 +126,10 @@ public static class ResumableDownloader
                 if (existing > 0)
                 {
                     request.Headers.Range = new RangeHeaderValue(existing, null);
+                    // RFC 9110 §13.1.5: weak ETags (W/"...") are forbidden in If-Range; fall back to Last-Modified.
                     if (!string.IsNullOrWhiteSpace(meta.ETag) &&
-                        EntityTagHeaderValue.TryParse(meta.ETag, out var etag))
+                        EntityTagHeaderValue.TryParse(meta.ETag, out var etag) &&
+                        !etag.IsWeak)
                     {
                         request.Headers.IfRange = new RangeConditionHeaderValue(etag);
                     }
@@ -117,8 +139,21 @@ public static class ResumableDownloader
                     }
                 }
 
-                using var response = await HttpClients.Download.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                    .ConfigureAwait(false);
+                HttpResponseMessage response;
+                using (var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    headerCts.CancelAfter(ReadStallTimeout);
+                    try
+                    {
+                        response = await HttpClients.Download.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new IOException($"等待服务器响应头超过 {(int)ReadStallTimeout.TotalSeconds} 秒（连接超时）");
+                    }
+                }
+                using var ownedResponse = response;
 
                 if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existing > 0)
                 {
@@ -137,9 +172,10 @@ public static class ResumableDownloader
                 if (existing > 0 && response.StatusCode == HttpStatusCode.PartialContent)
                 {
                     var rangeFrom = response.Content.Headers.ContentRange?.From;
-                    if (rangeFrom is not null && rangeFrom.Value != existing)
+                    if (rangeFrom is null || rangeFrom.Value != existing)
                     {
-                        Log.Warn($"服务器返回 206 起始偏移不匹配（期望 {existing}，实际 {rangeFrom.Value}），重新下载");
+                        var actual = rangeFrom?.ToString() ?? "(missing)";
+                        Log.Warn($"服务器返回 206 Content-Range 无效或不匹配（期望 {existing}，实际 {actual}），重新下载");
                         TryDelete(partPath);
                         existing = 0;
                         if (!restartedFrom416)
@@ -148,7 +184,7 @@ public static class ResumableDownloader
                             attempt--;
                             continue;
                         }
-                        throw new IOException($"206 Content-Range 偏移不匹配（{rangeFrom.Value} != {existing}）");
+                        throw new IOException($"206 Content-Range 无效或不匹配（{actual} != {existing}）");
                     }
                     resumed = true;
                 }
@@ -229,17 +265,8 @@ public static class ResumableDownloader
                              $"{Path.GetFileName(targetPath)}（{done} 字节）");
                 }
 
-                MoveWithRetry(partPath, targetPath);
-                if (keepMetaForCache)
-                {
-                    WriteMeta(metaPath, meta);
-                }
-                else
-                {
-                    TryDelete(metaPath);
-                }
-                progress?.Report(100);
-                return;
+                downloadCompleted = true;
+                break;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -269,6 +296,23 @@ public static class ResumableDownloader
                     throw;
                 }
             }
+        }
+
+        if (downloadCompleted)
+        {
+            // Keep MoveWithRetry outside the HTTP retry loop so a transient AV scan lock on the
+            // completed .part file never triggers a 416/delete of the finished download.
+            MoveWithRetry(partPath, targetPath);
+            if (keepMetaForCache)
+            {
+                WriteMeta(metaPath, meta);
+            }
+            else
+            {
+                TryDelete(metaPath);
+            }
+            progress?.Report(100);
+            return;
         }
 
         throw new InvalidOperationException("下载未完成：" + (lastError?.Message ?? "未知错误"), lastError);

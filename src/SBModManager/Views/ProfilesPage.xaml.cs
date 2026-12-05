@@ -52,29 +52,31 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
     {
         try
         {
-        var box = new TextBox
-        {
-            Text = Localization.T("方案 ") + DateTime.Now.ToString("MM-dd HH:mm"),
-            SelectionStart = 1000,
-        };
-        var dialog = new ContentDialog
-        {
-            Title = Localization.T("保存当前状态为方案"),
-            Content = box,
-            PrimaryButtonText = Localization.T("保存"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
+            var box = new TextBox
+            {
+                Text = Localization.T("方案 ") + DateTime.Now.ToString("MM-dd HH:mm"),
+                SelectionStart = 1000,
+            };
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("保存当前状态为方案"),
+                Content = box,
+                PrimaryButtonText = Localization.T("保存"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
 
-        var name = box.Text.Trim();
-        if (name.Length == 0) return;
+            var name = box.Text.Trim();
+            if (name.Length == 0) return;
 
-        var profile = ProfileStore.Capture(name);
-        ProfileStore.Save(profile);
-        Reload();
-        StatusText.Text = string.Format(Localization.T("已保存方案「{0}」（{1} 个启用）。"), name,
-                profile.Entries.Count(e => e.Enabled));
+            var profile = ProfileStore.Capture(name);
+            ProfileStore.Save(profile);
+            Reload();
+            StatusText.Text = string.Format(Localization.T("已保存方案「{0}」（{1} 个启用）。"), name,
+                profile.Entries.Count(entry => entry.Enabled));
         }
         catch (Exception ex)
         {
@@ -102,6 +104,7 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
                 DefaultButton = ContentDialogButton.Primary,
             };
             if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
 
             _busy = true;
             ProfileList.IsEnabled = false;
@@ -149,6 +152,7 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
                 DefaultButton = ContentDialogButton.Primary,
             };
             if (await Ui.Dialogs.ShowAsync(confirm, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
 
             var fresh = ProfileStore.Capture(profile.Name);
             profile.Entries = fresh.Entries;
@@ -183,6 +187,7 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
                 DefaultButton = ContentDialogButton.Primary,
             };
             if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
 
             var name = box.Text.Trim();
             if (name.Length == 0) return;
@@ -214,6 +219,7 @@ public sealed partial class ProfilesPage : Page, ILanguageAwarePage
                 DefaultButton = ContentDialogButton.Close,
             };
             if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_busy) return;
 
             ProfileStore.Delete(id);
             Reload();

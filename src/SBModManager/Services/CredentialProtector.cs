@@ -24,8 +24,20 @@ public static class CredentialProtector
         try
         {
             var bytes = Encoding.UTF8.GetBytes(plain);
-            var cipher = CryptProtect(bytes);
-            return cipher is null ? plain : Prefix + Convert.ToBase64String(cipher);
+            try
+            {
+                var cipher = CryptProtect(bytes);
+                if (cipher is null)
+                {
+                    Log.Warn($"DPAPI 加密敏感配置失败（Win32 错误 {Marshal.GetLastWin32Error()}），回退原文保存。");
+                    return plain;
+                }
+                return Prefix + Convert.ToBase64String(cipher);
+            }
+            finally
+            {
+                Array.Clear(bytes, 0, bytes.Length);
+            }
         }
         catch (Exception ex)
         {
@@ -86,7 +98,11 @@ public static class CredentialProtector
         }
         finally
         {
-            if (input.pbData != IntPtr.Zero) Marshal.FreeHGlobal(input.pbData);
+            if (input.pbData != IntPtr.Zero)
+            {
+                ZeroMemory(input.pbData, input.cbData);
+                Marshal.FreeHGlobal(input.pbData);
+            }
             if (output.pbData != IntPtr.Zero) LocalFree(output.pbData);
         }
     }
@@ -114,7 +130,24 @@ public static class CredentialProtector
         finally
         {
             if (input.pbData != IntPtr.Zero) Marshal.FreeHGlobal(input.pbData);
-            if (output.pbData != IntPtr.Zero) LocalFree(output.pbData);
+            if (output.pbData != IntPtr.Zero)
+            {
+                ZeroMemory(output.pbData, output.cbData);
+                LocalFree(output.pbData);
+            }
+        }
+    }
+
+    private static void ZeroMemory(IntPtr ptr, int length)
+    {
+        if (ptr == IntPtr.Zero || length <= 0) return;
+        var zeros = new byte[Math.Min(length, 4096)];
+        var offset = 0;
+        while (offset < length)
+        {
+            var chunk = Math.Min(zeros.Length, length - offset);
+            Marshal.Copy(zeros, 0, ptr + offset, chunk);
+            offset += chunk;
         }
     }
 

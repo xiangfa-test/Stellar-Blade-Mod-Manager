@@ -23,12 +23,12 @@ public sealed class NexusModDetail
     public string MetaText()
         => string.Join("  ·  ", new[]
         {
-            string.IsNullOrWhiteSpace(Author) ? "" : "作者 " + Author,
+            string.IsNullOrWhiteSpace(Author) ? "" : string.Format(Localization.T("作者 {0}"), Author),
             string.IsNullOrWhiteSpace(Version) ? "" : "v" + Version.TrimStart('v', 'V'),
-            Downloads > 0 ? $"{Downloads:N0} 下载" : "",
-            Endorsements > 0 ? $"{Endorsements:N0} 点赞" : "",
+            Downloads > 0 ? string.Format(Localization.T("{0} 下载"), Downloads.ToString("N0")) : "",
+            Endorsements > 0 ? string.Format(Localization.T("{0} 点赞"), Endorsements.ToString("N0")) : "",
             UpdatedTimestamp > 0
-                ? "更新于 " + DateTimeOffset.FromUnixTimeSeconds(UpdatedTimestamp).LocalDateTime.ToString("yyyy-MM-dd")
+                ? string.Format(Localization.T("更新于 {0}"), DateTimeOffset.FromUnixTimeSeconds(UpdatedTimestamp).LocalDateTime.ToString("yyyy-MM-dd"))
                 : "",
         }.Where(s => !string.IsNullOrEmpty(s)));
 }

@@ -48,11 +48,31 @@ public static class FileSafe
         File.Delete(path);
     }
 
-    /// <summary>Recursively delete a directory, clearing ReadOnly attributes on all files first.</summary>
+    /// <summary>Recursively delete a directory, clearing ReadOnly attributes without traversing reparse points.</summary>
     public static void DeleteDirectoryForce(string directory)
     {
         if (!Directory.Exists(directory)) return;
-        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        try
+        {
+            var rootAttr = File.GetAttributes(directory);
+            if ((rootAttr & FileAttributes.ReparsePoint) != 0)
+            {
+                Directory.Delete(directory, recursive: false);
+                return;
+            }
+        }
+        catch
+        {
+            // Fall through to standard deletion.
+        }
+
+        var opts = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
+        };
+        foreach (var file in Directory.EnumerateFiles(directory, "*", opts))
         {
             ClearReadOnly(file);
         }

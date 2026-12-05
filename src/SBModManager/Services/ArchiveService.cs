@@ -22,21 +22,43 @@ public static class ArchiveService
     public static bool IsPakPart(string path)
         => PakExtensions.Contains(Path.GetExtension(path).ToLowerInvariant());
 
+    private static bool IsRunningElevated()
+    {
+        try
+        {
+            using var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(id)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static string? Find7Zip()
     {
-        var candidates = new[]
+        var elevated = IsRunningElevated();
+        var candidates = new List<string>
         {
             @"C:\Program Files\7-Zip\7z.exe",
             @"C:\Program Files (x86)\7-Zip\7z.exe",
             @"C:\Program Files\Bandizip\bz.exe",
             @"C:\Program Files (x86)\Bandizip\bz.exe",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                @"Programs\7-Zip\7z.exe"),
         };
+        // Only trust user-writable install locations / PATH when not running elevated.
+        if (!elevated)
+        {
+            candidates.Add(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Programs\7-Zip\7z.exe"));
+        }
         foreach (var c in candidates)
         {
             if (File.Exists(c)) return c;
         }
+
+        if (elevated) return null;
 
         var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (var dir in pathVar.Split(';', StringSplitOptions.RemoveEmptyEntries))
@@ -72,8 +94,9 @@ public static class ArchiveService
 
         var destFull = NormalizeDest(destDir);
         using var zip = ZipFile.OpenRead(zipPath);
-        var count = 0;
-        long totalBytes = 0;
+        // Pre-validate every entry path before creating any file on disk so a later malicious entry
+        // can never be bypassed by an earlier IO error falling back to another extractor.
+        var fileEntries = new List<(ZipArchiveEntry Entry, string Target)>();
         foreach (var entry in zip.Entries)
         {
             if (string.IsNullOrEmpty(entry.FullName) ||
@@ -88,13 +111,16 @@ public static class ArchiveService
             {
                 throw new ArchiveSecurityException("压缩包包含非法路径: " + entry.FullName);
             }
-
-            count++;
-            if (count > maxEntries)
+            fileEntries.Add((entry, target));
+            if (fileEntries.Count > maxEntries)
             {
                 throw new ArchiveSecurityException($"压缩包条目过多（超过 {maxEntries}），已取消解压。");
             }
+        }
 
+        long totalBytes = 0;
+        foreach (var (entry, target) in fileEntries)
+        {
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             FileSafe.ClearReadOnly(target);
             using var input = entry.Open();
@@ -168,11 +194,22 @@ public static class ArchiveService
         try
         {
             var isBandizip = Path.GetFileName(sevenZip).Equals("bz.exe", StringComparison.OrdinalIgnoreCase);
+            var fullArchive = Path.GetFullPath(archive);
+            if (!isBandizip)
+            {
+                var precheckError = Precheck7ZipArchive(sevenZip, fullArchive, destDir);
+                if (precheckError is not null)
+                {
+                    Log.Warn($"拒绝通过 7-Zip 解压 {Path.GetFileName(archive)}: {precheckError}");
+                    return precheckError;
+                }
+            }
+
             var psi = new ProcessStartInfo(sevenZip)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = Path.GetDirectoryName(archive) ?? destDir,
+                WorkingDirectory = Path.GetDirectoryName(fullArchive) ?? destDir,
             };
             if (isBandizip)
             {
@@ -180,7 +217,7 @@ public static class ArchiveService
                 psi.ArgumentList.Add("-y");
                 psi.ArgumentList.Add("-p:");
                 psi.ArgumentList.Add("-o:" + destDir);
-                psi.ArgumentList.Add(archive);
+                psi.ArgumentList.Add(fullArchive);
             }
             else
             {
@@ -189,7 +226,7 @@ public static class ArchiveService
                 psi.ArgumentList.Add("-p");
                 psi.ArgumentList.Add("-o" + destDir);
                 psi.ArgumentList.Add("--");
-                psi.ArgumentList.Add(archive);
+                psi.ArgumentList.Add(fullArchive);
             }
 
             using var p = Process.Start(psi) ?? throw new InvalidOperationException("无法启动解压程序。");
@@ -209,12 +246,122 @@ public static class ArchiveService
             {
                 return $"解压失败（7-Zip 退出码 {p.ExitCode}）：{string.Join("；", errors)}";
             }
+
+            // Post-scan extracted directory: reject any symlinks/junctions (ReparsePoint) created by elevated 7z.
+            if (ContainsReparsePoint(destDir))
+            {
+                try { FileSafe.DeleteDirectoryForce(destDir); } catch { }
+                return "压缩包包含符号链接/联接点，出于安全原因已拒绝解压。";
+            }
             return null;
         }
         catch (Exception ex)
         {
             return "解压失败：" + ex.Message;
         }
+    }
+
+    private static string? Precheck7ZipArchive(string sevenZipExe, string fullArchive, string destDir)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(sevenZipExe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("l");
+            psi.ArgumentList.Add("-slt");
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add("--");
+            psi.ArgumentList.Add(fullArchive);
+
+            using var p = Process.Start(psi);
+            if (p is null) return null;
+            var output = p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(30_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return "检查压缩包清单超时。";
+            }
+            if (p.ExitCode != 0) return null;
+
+            var destFull = NormalizeDest(destDir);
+            var entryCount = 0;
+            long totalBytes = 0;
+            var inEntries = false;
+            foreach (var rawLine in output.Split('\n'))
+            {
+                var line = rawLine.TrimEnd('\r');
+                if (line == "----------")
+                {
+                    inEntries = true;
+                    continue;
+                }
+                if (!inEntries) continue;
+
+                if (line.StartsWith("Path = ", StringComparison.Ordinal))
+                {
+                    var entryPath = line["Path = ".Length..];
+                    entryCount++;
+                    if (entryCount > MaxEntries)
+                    {
+                        return $"压缩包条目过多（超过 {MaxEntries}），已取消解压。";
+                    }
+                    if (!string.IsNullOrEmpty(entryPath) && CombineSafe(destFull, entryPath) is null)
+                    {
+                        return "压缩包包含非法路径: " + entryPath;
+                    }
+                }
+                else if (line.StartsWith("Size = ", StringComparison.Ordinal) &&
+                         long.TryParse(line["Size = ".Length..], out var sz) && sz > 0)
+                {
+                    totalBytes += sz;
+                    if (totalBytes > MaxTotalBytes)
+                    {
+                        return "压缩包解压后体积过大，已取消解压。";
+                    }
+                }
+                else if (line.StartsWith("Symbolic Link = ", StringComparison.Ordinal) &&
+                         line.Length > "Symbolic Link = ".Length)
+                {
+                    return "压缩包包含符号链接，出于安全原因已拒绝解压。";
+                }
+                else if (line.StartsWith("Attributes = ", StringComparison.Ordinal) &&
+                         line["Attributes = ".Length..].Contains('L'))
+                {
+                    return "压缩包包含符号链接属性条目，已拒绝解压。";
+                }
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool ContainsReparsePoint(string dir)
+    {
+        if (!Directory.Exists(dir)) return false;
+        var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+        foreach (var entry in Directory.EnumerateFileSystemEntries(dir, "*", opts))
+        {
+            try
+            {
+                if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string NormalizeDest(string destDir)
@@ -398,16 +545,8 @@ public static class ArchiveService
 
     private static string? CombineSafe(string destFullWithSeparator, string entryKey)
     {
-        var rel = entryKey
-            .Replace('/', Path.DirectorySeparatorChar)
-            .Replace('\\', Path.DirectorySeparatorChar)
-            .TrimStart(Path.DirectorySeparatorChar);
-        if (rel.Split(Path.DirectorySeparatorChar).Any(part => part == ".."))
-        {
-            return null;
-        }
-
-        var full = Path.GetFullPath(Path.Combine(destFullWithSeparator, rel));
-        return full.StartsWith(destFullWithSeparator, StringComparison.OrdinalIgnoreCase) ? full : null;
+        var trimmed = (entryKey ?? "").TrimStart('/', '\\');
+        if (string.IsNullOrEmpty(trimmed)) return null;
+        return PathGuard.TryCombineUnderRoot(destFullWithSeparator, trimmed, out var full) ? full : null;
     }
 }

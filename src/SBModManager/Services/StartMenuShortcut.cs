@@ -120,15 +120,19 @@ public static class StartMenuShortcut
         var link = PathFor(name);
         var dir = Path.GetDirectoryName(link) ?? ProgramsDirectory;
         var workDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        static string Quote(string value) => value.Replace("'", "''");
+        // Pass every path as UTF-8 Base64 (strictly [A-Za-z0-9+/=]) so Unicode smart quotes,
+        // wildcards ([ ]), $, and backticks can never break out of PowerShell string literals.
+        static string B64(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
 
-        return $"New-Item -ItemType Directory -Force -Path '{Quote(dir)}' | Out-Null;" +
+        return "function _d($b){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))};" +
+               $"[System.IO.Directory]::CreateDirectory((_d '{B64(dir)}')) | Out-Null;" +
                "$ws=New-Object -ComObject WScript.Shell;" +
-               $"$s=$ws.CreateShortcut('{Quote(link)}');" +
-               $"$s.TargetPath='{Quote(target)}';" +
-               $"$s.WorkingDirectory='{Quote(workDir)}';" +
-               $"$s.IconLocation='{Quote(target)},0';" +
-               "$s.Description='剑星 MOD 管理器';" +
+               $"$s=$ws.CreateShortcut((_d '{B64(link)}'));" +
+               $"$t=_d '{B64(target)}';" +
+               "$s.TargetPath=$t;" +
+               $"$s.WorkingDirectory=_d '{B64(workDir)}';" +
+               "$s.IconLocation=($t+',0');" +
+               $"$s.Description=_d '{B64("剑星 MOD 管理器")}';" +
                "$s.Save()";
     }
 

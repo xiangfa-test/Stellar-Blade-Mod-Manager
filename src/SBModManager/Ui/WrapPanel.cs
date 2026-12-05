@@ -20,6 +20,11 @@ public sealed class WrapPanel : Panel
 
         foreach (var child in Children)
         {
+            if (child.Visibility == Visibility.Collapsed)
+            {
+                child.Measure(new Size(0, 0));
+                continue;
+            }
             child.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             var size = child.DesiredSize;
 
@@ -45,6 +50,11 @@ public sealed class WrapPanel : Panel
 
         foreach (var child in Children)
         {
+            if (child.Visibility == Visibility.Collapsed)
+            {
+                child.Arrange(new Rect(0, 0, 0, 0));
+                continue;
+            }
             var size = child.DesiredSize;
             if (x > 0 && x + size.Width > finalSize.Width)
             {

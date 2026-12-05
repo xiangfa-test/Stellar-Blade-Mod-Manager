@@ -156,7 +156,8 @@ public static class LibraryLocationService
         {
             if (!Directory.Exists(dir)) return 0;
             return Directory.EnumerateDirectories(dir)
-                .Count(d => File.Exists(Path.Combine(d, ModStore.MetaFileName)));
+                .Count(d => !ModStore.IsStagingFolderName(Path.GetFileName(d)) &&
+                            File.Exists(Path.Combine(d, ModStore.MetaFileName)));
         }
         catch
         {
@@ -208,10 +209,10 @@ public static class LibraryLocationService
         {
             foreach (var dir in Directory.EnumerateDirectories(oldRoot))
             {
+                var id = Path.GetFileName(dir);
+                if (ModStore.IsStagingFolderName(id) || !PathGuard.IsSafeSegment(id)) continue;
                 var metaPath = Path.Combine(dir, ModStore.MetaFileName);
                 if (!File.Exists(metaPath)) continue;
-                var id = Path.GetFileName(dir);
-                if (!PathGuard.IsSafeSegment(id)) continue;
                 modDirs.Add((id, dir, id));
             }
         }
@@ -273,41 +274,94 @@ public static class LibraryLocationService
             }
         }
 
-        // Commit configuration switch only after every mod copy succeeded.
-        Directory.CreateDirectory(desired);
-        AppPaths.SetCustomModsRoot(isDefault ? null : desired);
-        State.Config.LibraryDir = isDefault ? null : desired;
-        State.SaveConfig();
+        // In switch-only mode (not migrating old mods), undeploy active mods from the old library
+        // BEFORE switching so they don't become invisible orphans in the game folder.
+        if (!migrateExisting && State.GameDir is not null && State.Deployed.Mods.Count > 0)
+        {
+            var oldIds = State.Deployed.Mods.Keys.ToList();
+            foreach (var oldId in oldIds)
+            {
+                try { Deployer.Undeploy(oldId); }
+                catch (Exception ex) { Log.Warn($"切换模组库前停用旧模组失败 {oldId}: {ex.Message}"); }
+            }
+        }
+
+        // Commit configuration switch only after every mod copy succeeded; abort & rollback if config save fails.
+        var prevCustom = AppPaths.IsCustomModsRoot ? AppPaths.ModsRoot : null;
+        var prevConfigDir = State.Config.LibraryDir;
+        try
+        {
+            Directory.CreateDirectory(desired);
+            AppPaths.SetCustomModsRoot(isDefault ? null : desired);
+            State.Config.LibraryDir = isDefault ? null : desired;
+            if (State is AppState app) app.SaveConfigOrThrow(); else State.SaveConfig();
+        }
+        catch (Exception ex)
+        {
+            AppPaths.SetCustomModsRoot(prevCustom);
+            State.Config.LibraryDir = prevConfigDir;
+            foreach (var created in copiedDestDirs)
+            {
+                try { FileSafe.DeleteDirectoryForce(created); } catch { }
+            }
+            Log.Error("保存模组库配置失败，已回滚切换", ex);
+            return new LibrarySwitchResult
+            {
+                Success = false,
+                Error = string.Format(Localization.T("迁移模组失败（原目录未受影响）: {0}"), ex.Message),
+                NewPath = oldRoot,
+            };
+        }
+
         State.ReloadLibrary();
         Log.Info($"已切换模组库目录: {oldRoot} -> {desired}（迁移={migratedOldDirs.Count}，跳过={skipped}）");
 
         var redeployed = false;
+        var redeployFailed = 0;
         if (State.GameDir is { } gameDir && State.Deployed.Mods.Count > 0)
         {
             try
             {
-                Deployer.RedeployAll(gameDir);
-                redeployed = true;
+                var (ok, failed) = Deployer.RedeployAll(gameDir);
+                redeployFailed = failed;
+                redeployed = ok > 0 && failed == 0;
+                if (failed > 0)
+                {
+                    warnings.Add(string.Format(Localization.T("切换后重建部署出现警告: {0}"), $"成功 {ok}，失败 {failed}"));
+                }
             }
             catch (Exception ex)
             {
+                redeployFailed = 1;
                 Log.Warn("切换模组库后重建部署失败: " + ex.Message);
                 warnings.Add(string.Format(Localization.T("切换后重建部署出现警告: {0}"), ex.Message));
             }
         }
-
-        // Remove old copies only after config commit & redeploy completed.
-        foreach (var oldModDir in migratedOldDirs)
+        else if (migrateExisting && State.Deployed.Mods.Count > 0)
         {
-            try
+            // GameDir not set: rewrite recorded Sources/DisplacedSources prefixes to point at the new library.
+            RewriteDeployedSourcePrefixes(oldRoot, desired);
+        }
+
+        // Remove old copies only after config commit & clean redeploy completed (keep old dirs if redeploy had failures).
+        if (redeployFailed == 0)
+        {
+            foreach (var oldModDir in migratedOldDirs)
             {
-                FileSafe.DeleteDirectoryForce(oldModDir);
+                try
+                {
+                    FileSafe.DeleteDirectoryForce(oldModDir);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"清理旧模组目录失败 {oldModDir}: {ex.Message}");
+                    warnings.Add(string.Format(Localization.T("旧目录部分文件被占用，未能自动清理: {0}"), Path.GetFileName(oldModDir)));
+                }
             }
-            catch (Exception ex)
-            {
-                Log.Warn($"清理旧模组目录失败 {oldModDir}: {ex.Message}");
-                warnings.Add(string.Format(Localization.T("旧目录部分文件被占用，未能自动清理: {0}"), Path.GetFileName(oldModDir)));
-            }
+        }
+        else if (migratedOldDirs.Count > 0)
+        {
+            Log.Warn("由于重建部署存在失败项，已保留旧模组目录以防数据丢失: " + oldRoot);
         }
 
         return new LibrarySwitchResult
@@ -321,10 +375,47 @@ public static class LibraryLocationService
         };
     }
 
+    private static void RewriteDeployedSourcePrefixes(string oldRoot, string newRoot)
+    {
+        var oldPrefix = oldRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var newPrefix = newRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var changed = false;
+        foreach (var dep in State.Deployed.Mods.Values)
+        {
+            foreach (var key in dep.Sources.Keys.ToList())
+            {
+                var val = dep.Sources[key];
+                if (val.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    dep.Sources[key] = newPrefix + val[oldPrefix.Length..];
+                    changed = true;
+                }
+            }
+            foreach (var key in dep.DisplacedSources.Keys.ToList())
+            {
+                var val = dep.DisplacedSources[key];
+                if (val.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    dep.DisplacedSources[key] = newPrefix + val[oldPrefix.Length..];
+                    changed = true;
+                }
+            }
+        }
+        if (changed)
+        {
+            if (State is AppState app) app.SaveDeployedOrThrow(); else State.SaveDeployed();
+        }
+    }
+
     private static void CopyDirectoryRecursive(string sourceDir, string destDir)
     {
         Directory.CreateDirectory(destDir);
-        foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+        var opts = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+        };
+        foreach (var file in Directory.EnumerateFiles(sourceDir, "*", opts))
         {
             var rel = Path.GetRelativePath(sourceDir, file);
             var target = PathGuard.CombineUnderRoot(destDir, rel, "LibraryMigration file");

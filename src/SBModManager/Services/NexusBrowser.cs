@@ -18,11 +18,11 @@ public sealed class NexusModSummary
     public string PageUrl(string domain) => $"https://www.nexusmods.com/{domain}/mods/{ModId}";
     public string MetaText => string.Join("  ·  ", new[]
     {
-        string.IsNullOrWhiteSpace(Author) ? "" : "作者 " + Author,
+        string.IsNullOrWhiteSpace(Author) ? "" : string.Format(Localization.T("作者 {0}"), Author),
         string.IsNullOrWhiteSpace(Version) ? "" : "v" + Version.TrimStart('v', 'V'),
-        Downloads > 0 ? $"{Downloads:N0} 下载" : "",
+        Downloads > 0 ? string.Format(Localization.T("{0} 下载"), Downloads.ToString("N0")) : "",
         UpdatedTimestamp > 0
-            ? "更新于 " + DateTimeOffset.FromUnixTimeSeconds(UpdatedTimestamp).LocalDateTime.ToString("yyyy-MM-dd")
+            ? string.Format(Localization.T("更新于 {0}"), DateTimeOffset.FromUnixTimeSeconds(UpdatedTimestamp).LocalDateTime.ToString("yyyy-MM-dd"))
             : "",
     }.Where(s => !string.IsNullOrEmpty(s)));
 }

@@ -37,7 +37,7 @@ public static class ProfileStore
             {
                 try
                 {
-                    var profile = JsonSerializer.Deserialize<ModProfile>(File.ReadAllText(file));
+                    var profile = JsonSerializer.Deserialize<ModProfile>(FileSafe.ReadAllTextWithRetry(file));
                     if (profile is not null && !string.IsNullOrWhiteSpace(profile.Name)) result.Add(profile);
                 }
                 catch (Exception ex)
@@ -107,66 +107,77 @@ public static class ProfileStore
             return (-1, 0);
         }
 
-        // Deduplicate by ModId (last entry wins) so malformed profiles never throw ArgumentException.
-        var entries = new Dictionary<string, ProfileEntry>(StringComparer.OrdinalIgnoreCase);
-        foreach (var e in profile.Entries)
+        return Deployer.ExecuteSerialized(() =>
         {
-            if (!string.IsNullOrWhiteSpace(e.ModId))
+            // Deduplicate by ModId (last entry wins) so malformed profiles never throw ArgumentException.
+            var entries = new Dictionary<string, ProfileEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in profile.Entries)
             {
-                entries[e.ModId] = e;
+                if (!string.IsNullOrWhiteSpace(e.ModId))
+                {
+                    entries[e.ModId] = e;
+                }
             }
-        }
 
-        // Disable mods not enabled in the target profile, plus any orphaned deployed records.
-        var libraryIds = state.Library.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        List<string> currentlyDeployed;
-        lock (Deployer.StateSyncRoot)
-        {
-            currentlyDeployed = state.Deployed.Mods.Keys.ToList();
-        }
-        foreach (var deployedId in currentlyDeployed)
-        {
-            if (!libraryIds.Contains(deployedId) ||
-                !entries.TryGetValue(deployedId, out var entry) || !entry.Enabled)
+            // Disable mods not enabled in the target profile, plus any orphaned deployed records.
+            var libraryIds = state.Library.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var currentlyDeployed = state.Deployed.Mods.Keys.ToList();
+            foreach (var deployedId in currentlyDeployed)
             {
-                Deployer.Undeploy(deployedId);
+                if (!libraryIds.Contains(deployedId) ||
+                    !entries.TryGetValue(deployedId, out var entry) || !entry.Enabled)
+                {
+                    Deployer.Undeploy(deployedId);
+                }
             }
-        }
 
-        // Track already-enabled mods whose priority changed so their PAK prefixes and conflict order update on disk.
-        var priorityChangedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var mod in state.Library)
-        {
-            if (!entries.TryGetValue(mod.Id, out var entry)) continue;
-            if (mod.Priority != entry.Priority)
+            // Update priorities and determine the lowest priority that changed or will be newly enabled;
+            // any already-enabled mod at or above that priority must be re-deployed in order so conflict
+            // precedence is never inverted (e.g., demoting A below B).
+            var minAffectedPriority = int.MaxValue;
+            foreach (var mod in state.Library)
             {
-                if (state.IsEnabled(mod.Id)) priorityChangedIds.Add(mod.Id);
-                mod.Priority = entry.Priority;
-                ModStore.Save(mod);
+                if (!entries.TryGetValue(mod.Id, out var entry)) continue;
+                var wasEnabled = state.IsEnabled(mod.Id);
+                if (mod.Priority != entry.Priority)
+                {
+                    if (wasEnabled || entry.Enabled)
+                    {
+                        minAffectedPriority = Math.Min(minAffectedPriority, Math.Min(mod.Priority, entry.Priority));
+                    }
+                    mod.Priority = entry.Priority;
+                    ModStore.Save(mod);
+                }
+                else if (!wasEnabled && entry.Enabled)
+                {
+                    minAffectedPriority = Math.Min(minAffectedPriority, entry.Priority);
+                }
             }
-        }
-        state.ReloadLibrary();
+            state.ReloadLibrary();
 
-        // Undeploy priority-changed mods before re-deploying in the new priority order.
-        foreach (var id in priorityChangedIds)
-        {
-            Deployer.Undeploy(id);
-        }
+            if (minAffectedPriority < int.MaxValue)
+            {
+                foreach (var mod in state.Library.Where(m => state.IsEnabled(m.Id) && m.Priority >= minAffectedPriority).ToList())
+                {
+                    Deployer.Undeploy(mod.Id);
+                }
+            }
 
-        var enabled = 0;
-        var failed = 0;
-        foreach (var entry in entries.Values.Where(e => e.Enabled).OrderBy(e => e.Priority))
-        {
-            var mod = state.Library.FirstOrDefault(m => m.Id == entry.ModId);
-            if (mod is null) continue;
-            progress?.Report("部署 " + mod.Name);
-            if (state.IsEnabled(mod.Id)) { enabled++; continue; }
-            var result = Deployer.Deploy(mod, gameDir, force: true);
-            if (result.Success) enabled++;
-            else failed++;
-        }
+            var enabled = 0;
+            var failed = 0;
+            foreach (var entry in entries.Values.Where(e => e.Enabled).OrderBy(e => e.Priority))
+            {
+                var mod = state.Library.FirstOrDefault(m => m.Id == entry.ModId);
+                if (mod is null) continue;
+                progress?.Report("部署 " + mod.Name);
+                if (state.IsEnabled(mod.Id)) { enabled++; continue; }
+                var result = Deployer.Deploy(mod, gameDir, force: true);
+                if (result.Success) enabled++;
+                else failed++;
+            }
 
-        state.ReloadLibrary();
-        return (enabled, failed);
+            state.ReloadLibrary();
+            return (enabled, failed);
+        });
     }
 }

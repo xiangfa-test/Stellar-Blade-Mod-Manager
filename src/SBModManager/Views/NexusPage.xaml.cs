@@ -34,6 +34,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     private bool _suppressFilter;
     private bool _initialLoaded;
     private bool _gridMode = true;
+    private bool _downloading;
 
     private static IAppState State => AppServices.State;
 
@@ -57,6 +58,32 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
 
     public void OnLanguageChanged()
     {
+        if (TagBox.Items.Count > 0)
+        {
+            _suppressFilter = true;
+            try
+            {
+                var idx = TagBox.SelectedIndex;
+                TagBox.Items[0] = Localization.T("全部标签");
+                if (idx >= 0) TagBox.SelectedIndex = idx;
+            }
+            finally
+            {
+                _suppressFilter = false;
+            }
+        }
+
+        if (_all.Count > 0 && Items.Count > 0)
+        {
+            var prevShown = _shown;
+            Items.Clear();
+            _shown = 0;
+            while (_shown < prevShown && _shown < _all.Count)
+            {
+                AppendPage();
+            }
+        }
+
         ApplyViewMode();
         if (IsLoaded && Items.Count > 0)
         {
@@ -222,7 +249,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (!IsLoaded || _suppressFilter || TagBox.SelectedIndex < 0) return;
+            if (!IsLoaded || _suppressFilter || Localization.IsApplying || TagBox.SelectedIndex < 0) return;
             await LoadAsync();
         }
         catch (Exception ex)
@@ -343,7 +370,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (!IsLoaded || _suppressFilter || KindBox.SelectedIndex < 0) return;
+            if (!IsLoaded || _suppressFilter || Localization.IsApplying || KindBox.SelectedIndex < 0) return;
             await LoadAsync();
         }
         catch (Exception ex)
@@ -356,7 +383,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (!IsLoaded || _suppressFilter || AdultBox.SelectedIndex < 0) return;
+            if (!IsLoaded || _suppressFilter || Localization.IsApplying || AdultBox.SelectedIndex < 0) return;
             var mode = (AdultBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "include";
             if (!string.Equals(State.Config.NexusAdultFilter, mode, StringComparison.OrdinalIgnoreCase))
             {
@@ -457,6 +484,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
+            if (_downloading) return;
             if (sender is not Button { Tag: int modId }) return;
             var key = State.Config.NexusApiKey;
             if (string.IsNullOrWhiteSpace(key)) return;
@@ -476,7 +504,9 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 DefaultButton = ContentDialogButton.Primary,
             };
             if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary) return;
+            if (_downloading) return;
 
+            _downloading = true;
             SetBusy(true);
             try
             {
@@ -513,6 +543,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
             }
             finally
             {
+                _downloading = false;
                 SetBusy(false);
             }
         }

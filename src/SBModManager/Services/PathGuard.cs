@@ -12,14 +12,25 @@ public static class PathGuard
         '\\', '/', ':', '*', '?', '"', '<', '>', '|', '\0',
     };
 
-    /// <summary>True when <paramref name="segment"/> is a single safe path segment (no separators, no "..").</summary>
+    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    /// <summary>True when <paramref name="segment"/> is a single safe path segment (no separators, no "..", no reserved names).</summary>
     public static bool IsSafeSegment(string? segment)
     {
         if (string.IsNullOrWhiteSpace(segment)) return false;
         var trimmed = segment.Trim();
         if (trimmed is "." or "..") return false;
+        if (trimmed.TrimEnd('.').Length == 0) return false;
         if (trimmed.IndexOfAny(InvalidSegmentChars) >= 0) return false;
-        return !trimmed.Any(char.IsControl);
+        if (trimmed.Any(char.IsControl)) return false;
+
+        var baseName = trimmed.Split('.')[0];
+        return !ReservedDeviceNames.Contains(baseName);
     }
 
     /// <summary>
@@ -46,7 +57,7 @@ public static class PathGuard
         if (parts.Length == 0) return false;
         foreach (var part in parts)
         {
-            if (part is "." or "..") return false;
+            if (!IsSafeSegment(part)) return false;
         }
 
         try
@@ -118,7 +129,7 @@ public static class PathGuard
         var current = full;
         var tail = new Stack<string>();
 
-        while (!string.IsNullOrEmpty(current) && !Directory.Exists(current) && !File.Exists(current))
+        while (!string.IsNullOrEmpty(current) && !ExistsOrReparsePoint(current))
         {
             var name = Path.GetFileName(current);
             var parent = Path.GetDirectoryName(current);
@@ -130,13 +141,28 @@ public static class PathGuard
             current = parent;
         }
 
-        // Walk every existing ancestor from root to leaf so intermediate junctions are resolved too.
+        // Walk every existing ancestor from root to leaf so intermediate junctions/symlinks (including dangling ones) are resolved.
         var resolved = ResolveExistingChain(current);
         while (tail.Count > 0)
         {
             resolved = Path.Combine(resolved, tail.Pop());
         }
         return Path.GetFullPath(resolved);
+    }
+
+    private static bool ExistsOrReparsePoint(string path)
+    {
+        if (Directory.Exists(path) || File.Exists(path)) return true;
+        try
+        {
+            // Dangling symlinks/junctions return false for File.Exists/Directory.Exists,
+            // but File.GetAttributes succeeds and exposes FileAttributes.ReparsePoint.
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string ResolveExistingChain(string existingPath)
@@ -150,24 +176,46 @@ public static class PathGuard
         foreach (var seg in segments)
         {
             var next = Path.Combine(acc, seg);
+            FileAttributes attrs;
             try
             {
-                FileSystemInfo? target = null;
-                if (Directory.Exists(next))
-                {
-                    target = Directory.ResolveLinkTarget(next, returnFinalTarget: true);
-                }
-                else if (File.Exists(next))
-                {
-                    target = File.ResolveLinkTarget(next, returnFinalTarget: true);
-                }
-
-                acc = target is not null ? Path.GetFullPath(target.FullName) : next;
+                attrs = File.GetAttributes(next);
             }
             catch
             {
                 acc = next;
+                continue;
             }
+
+            if ((attrs & FileAttributes.ReparsePoint) == 0)
+            {
+                acc = next;
+                continue;
+            }
+
+            // Reparse point detected: resolve strictly (fail closed if unreadable/unresolvable).
+            FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
+                ? Directory.ResolveLinkTarget(next, returnFinalTarget: true)
+                : File.ResolveLinkTarget(next, returnFinalTarget: true);
+            if (target is not null)
+            {
+                acc = Path.GetFullPath(target.FullName);
+                continue;
+            }
+
+            // Dangling symlink: LinkTarget holds the raw target even when the final target doesn't exist yet.
+            var info = (attrs & FileAttributes.Directory) != 0
+                ? (FileSystemInfo)new DirectoryInfo(next)
+                : new FileInfo(next);
+            if (!string.IsNullOrWhiteSpace(info.LinkTarget))
+            {
+                acc = Path.IsPathRooted(info.LinkTarget)
+                    ? Path.GetFullPath(info.LinkTarget)
+                    : Path.GetFullPath(Path.Combine(acc, info.LinkTarget));
+                continue;
+            }
+
+            throw new InvalidOperationException("无法解析符号链接/联接点目标: " + next);
         }
         return acc;
     }

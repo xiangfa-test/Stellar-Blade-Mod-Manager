@@ -38,6 +38,7 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
     private DownloadFallbackController? _fallback;
     private CancellationTokenSource? _pageCts;
     private bool _leftPage;
+    private bool _downloading;
 
     private static IAppState State => AppServices.State;
 
@@ -51,12 +52,14 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
     public void OnLanguageChanged()
     {
         TranslateButton.Content = _translated is not null ? Localization.T("原文") : Localization.T("翻译");
+        if (_detail is not null) MetaText.Text = _detail.MetaText();
         RenderFilesList();
     }
 
     private void CancelPageWork()
     {
         _leftPage = true;
+        _downloading = false;
         _pageCts?.Cancel();
         _pageCts?.Dispose();
         _pageCts = null;
@@ -280,10 +283,12 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
 
     private async Task DownloadSpecificAsync(NexusFileInfo? specificFile)
     {
+        if (_downloading) return;
         var key = State.Config.NexusApiKey;
         if (string.IsNullOrWhiteSpace(key) || _leftPage) return;
 
         var ct = _pageCts?.Token ?? CancellationToken.None;
+        _downloading = true;
         BusyRing.IsActive = true;
         DownloadButton.IsEnabled = false;
         FilesList.IsEnabled = false;
@@ -322,6 +327,7 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
         }
         finally
         {
+            _downloading = false;
             if (!_leftPage)
             {
                 BusyRing.IsActive = false;

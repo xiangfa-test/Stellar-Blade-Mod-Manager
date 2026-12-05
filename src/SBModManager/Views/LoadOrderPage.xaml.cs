@@ -81,18 +81,39 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
         EmptyOrderPanel.Visibility = Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void Refresh_Click(object sender, RoutedEventArgs e) => Reload();
+    private void Refresh_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        Reload();
+    }
 
-    private void Top_Click(object sender, RoutedEventArgs e) => MoveSelectedTo(0);
+    private void Top_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        MoveSelectedTo(0);
+    }
 
-    private void Up_Click(object sender, RoutedEventArgs e) => MoveSelected(-1);
+    private void Up_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        MoveSelected(-1);
+    }
 
-    private void Down_Click(object sender, RoutedEventArgs e) => MoveSelected(+1);
+    private void Down_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        MoveSelected(+1);
+    }
 
-    private void Bottom_Click(object sender, RoutedEventArgs e) => MoveSelectedTo(Items.Count - 1);
+    private void Bottom_Click(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        MoveSelectedTo(Items.Count - 1);
+    }
 
     private void MoveSelected(int delta)
     {
+        if (_applying) return;
         if (OrderList.SelectedItem is not LoadOrderItem item) return;
         var index = Items.IndexOf(item);
         MoveSelectedTo(index + delta);
@@ -100,6 +121,7 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
 
     private void MoveSelectedTo(int target)
     {
+        if (_applying) return;
         if (OrderList.SelectedItem is not LoadOrderItem item) return;
         var index = Items.IndexOf(item);
         if (index < 0 || target < 0 || target >= Items.Count || index == target) return;
@@ -109,7 +131,11 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
         SaveOrder();
     }
 
-    private void OrderList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args) => SaveOrder();
+    private void OrderList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        if (_applying) return;
+        SaveOrder();
+    }
 
     private void SaveOrder(bool markPending = true)
     {
@@ -148,7 +174,7 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
             }
 
             _applying = true;
-            if (sender is Control ctrl) ctrl.IsEnabled = false;
+            SetOrderEditingEnabled(false);
             try
             {
                 SaveOrder(markPending: false);
@@ -178,12 +204,24 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
             finally
             {
                 _applying = false;
-                if (sender is Control c) c.IsEnabled = true;
+                SetOrderEditingEnabled(true);
             }
         }
         catch (Exception ex)
         {
             Log.Error("界面操作失败: Apply_Click", ex);
         }
+    }
+
+    private void SetOrderEditingEnabled(bool enabled)
+    {
+        ApplyButton.IsEnabled = enabled;
+        TopButton.IsEnabled = enabled;
+        UpButton.IsEnabled = enabled;
+        DownButton.IsEnabled = enabled;
+        BottomButton.IsEnabled = enabled;
+        RefreshButton.IsEnabled = enabled;
+        OrderList.CanDragItems = enabled;
+        OrderList.CanReorderItems = enabled;
     }
 }

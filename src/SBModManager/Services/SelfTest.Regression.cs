@@ -28,14 +28,24 @@ public static partial class SelfTest
         tempCleanup.Add(workRoot);
 
         // ------------------------------------------------------------ 1. PathGuard & Safety Guard
-        check("安全边界：PathGuard 拒绝路径穿越与绝对路径",
+        check("安全边界：PathGuard 拒绝路径穿越、绝对路径与 Windows 保留设备名",
             !PathGuard.TryCombineUnderRoot(workRoot, @"..\escape.txt", out _) &&
             !PathGuard.TryCombineUnderRoot(workRoot, @"a\..\..\escape.txt", out _) &&
             !PathGuard.TryCombineUnderRoot(workRoot, @"C:\Windows\System32\cmd.exe", out _) &&
+            !PathGuard.TryCombineUnderRoot(workRoot, @"sub\CON.pak", out _) &&
             !PathGuard.IsSafeSegment("..") &&
+            !PathGuard.IsSafeSegment("...") &&
+            !PathGuard.IsSafeSegment("CON") &&
+            !PathGuard.IsSafeSegment("NUL.txt") &&
+            !PathGuard.IsSafeSegment("COM1") &&
             !PathGuard.IsSafeSegment(@"a\b") &&
             PathGuard.TryCombineUnderRoot(workRoot, @"sub/ok.pak", out var safeJoined) &&
             PathGuard.IsUnderRoot(workRoot, safeJoined));
+
+        check("暂存目录隔离：ModStore 忽略迁移与备份临时目录",
+            ModStore.IsStagingFolderName(".migrating-abc123") &&
+            ModStore.IsStagingFolderName("mod123.bak-20261205") &&
+            !ModStore.IsStagingFolderName("a1b2c3d4e5f6"));
 
         check("自检守卫：拒绝 %TEMP% 根本身与子串伪装路径",
             UnsafeGameDirReason(Path.GetTempPath()) is not null &&
@@ -367,12 +377,20 @@ public static partial class SelfTest
 
         var origLibDir = AppServices.State.Config.LibraryDir;
         var origCustom = AppPaths.IsCustomModsRoot ? AppPaths.ModsRoot : null;
-        var customLib = Path.Combine(Path.GetTempPath(), "sbmm-selftest-lib-" + Guid.NewGuid().ToString("N")[..8]);
-        tempCleanup.Add(customLib);
+        var sandboxLibA = Path.Combine(Path.GetTempPath(), "sbmm-selftest-lib-a-" + Guid.NewGuid().ToString("N")[..8]);
+        var sandboxLibB = Path.Combine(Path.GetTempPath(), "sbmm-selftest-lib-b-" + Guid.NewGuid().ToString("N")[..8]);
+        tempCleanup.Add(sandboxLibA);
+        tempCleanup.Add(sandboxLibB);
         var libMod = new ModRecord { Name = "RegCustomLibMod", Type = ModType.Pak, Priority = 60 };
-        var libModOrigDir = AppPaths.ModDir(libMod.Id);
         try
         {
+            // Isolate into empty sandbox dirs under %TEMP% so this check never touches any live library.
+            Directory.CreateDirectory(sandboxLibA);
+            AppPaths.SetCustomModsRoot(sandboxLibA);
+            AppServices.State.Config.LibraryDir = sandboxLibA;
+            AppServices.State.ReloadLibrary();
+
+            var libModOrigDir = AppPaths.ModDir(libMod.Id);
             Directory.CreateDirectory(libModOrigDir);
             File.WriteAllText(Path.Combine(libModOrigDir, "CustomLib_P.pak"), "LIB-DATA");
             libMod.Files = new List<string> { "CustomLib_P.pak" };
@@ -380,12 +398,12 @@ public static partial class SelfTest
             AppServices.State.ReloadLibrary();
             var enabledBefore = ModActions.Enable(libMod);
 
-            var sw1 = LibraryLocationService.SwitchTo(customLib, migrateExisting: true);
-            var movedFile = Path.Combine(customLib, libMod.Id, "CustomLib_P.pak");
+            var sw1 = LibraryLocationService.SwitchTo(sandboxLibB, migrateExisting: true);
+            var movedFile = Path.Combine(sandboxLibB, libMod.Id, "CustomLib_P.pak");
             var switchedOk = sw1.Success &&
                              AppPaths.IsCustomModsRoot &&
-                             string.Equals(AppPaths.ModsRoot, customLib, StringComparison.OrdinalIgnoreCase) &&
-                             string.Equals(AppServices.State.Config.LibraryDir, customLib, StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(AppPaths.ModsRoot, sandboxLibB, StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(AppServices.State.Config.LibraryDir, sandboxLibB, StringComparison.OrdinalIgnoreCase) &&
                              File.Exists(movedFile) &&
                              !Directory.Exists(libModOrigDir) &&
                              AppServices.State.Library.Any(m => m.Id == libMod.Id);
@@ -393,14 +411,13 @@ public static partial class SelfTest
                 enabledBefore.Success && switchedOk,
                 sw1.Error ?? $"migrated={sw1.MigratedCount} redeployed={sw1.Redeployed}");
 
-            var swBack = LibraryLocationService.SwitchTo(null, migrateExisting: true);
-            var restoredFile = Path.Combine(AppPaths.DefaultModsRoot, libMod.Id, "CustomLib_P.pak");
-            check("自定义模组库：恢复默认路径后模组完整迁回",
+            var swBack = LibraryLocationService.SwitchTo(sandboxLibA, migrateExisting: true);
+            var restoredFile = Path.Combine(sandboxLibA, libMod.Id, "CustomLib_P.pak");
+            check("自定义模组库：迁回原目录后模组完整保留",
                 swBack.Success &&
-                !AppPaths.IsCustomModsRoot &&
-                AppServices.State.Config.LibraryDir is null &&
+                string.Equals(AppPaths.ModsRoot, sandboxLibA, StringComparison.OrdinalIgnoreCase) &&
                 File.Exists(restoredFile) &&
-                !Directory.Exists(Path.Combine(customLib, libMod.Id)),
+                !Directory.Exists(Path.Combine(sandboxLibB, libMod.Id)),
                 swBack.Error);
         }
         finally
@@ -412,10 +429,17 @@ public static partial class SelfTest
             AppServices.State.ReloadLibrary();
         }
 
-        // ------------------------------------------------------------ 12. ToggleBinding virtualization guard
+        // ------------------------------------------------------------ 12. ToggleBinding virtualization guard & Localization empty ToggleSwitch
         var toggleGuardOk = OnUiThread(() =>
         {
-            var toggle = new Microsoft.UI.Xaml.Controls.ToggleSwitch();
+            var toggle = new Microsoft.UI.Xaml.Controls.ToggleSwitch
+            {
+                OnContent = "",
+                OffContent = "",
+            };
+            Localization.Apply(toggle);
+            var emptyPreserved = (toggle.OnContent as string) == "" && (toggle.OffContent as string) == "";
+
             var userEvents = 0;
             var syncedEvents = 0;
             toggle.Toggled += (_, _) =>
@@ -428,8 +452,8 @@ public static partial class SelfTest
             SBModManager.Ui.ToggleBinding.Sync(toggle, true);
             var afterProgrammatic = userEvents == 0 && syncedEvents == 3 && toggle.IsOn;
             toggle.IsOn = false; // simulates user toggle outside ToggleBinding
-            return afterProgrammatic && userEvents == 1 && !SBModManager.Ui.ToggleBinding.GetIsSyncing(toggle);
+            return emptyPreserved && afterProgrammatic && userEvents == 1 && !SBModManager.Ui.ToggleBinding.GetIsSyncing(toggle);
         }, false);
-        check("虚拟化开关守卫：容器复用同步不触发误启用且真实点击正常触发", toggleGuardOk);
+        check("虚拟化开关守卫：保留空开关文案且容器复用不触发误启用", toggleGuardOk);
     }
 }

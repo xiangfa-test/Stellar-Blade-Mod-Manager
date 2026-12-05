@@ -65,8 +65,8 @@ try {
     $binDir = Join-Path $root "src\SBModManager\bin\$Platform\$Configuration\net8.0-windows10.0.19041.0\win-x64"
     if (-not (Test-Path $binDir)) { throw "build output not found: $binDir" }
 
-    # Preserve a portable data folder next to the exe across rebuilds (restored in finally).
-    $stash = Join-Path $env:TEMP ("sbmm-dist-data-" + [guid]::NewGuid().ToString("N"))
+    # Preserve a portable data folder next to the exe across rebuilds (same volume so Move-Item works on non-C: drives).
+    $stash = Join-Path (Split-Path -Parent $outDir) (".sbmm-dist-data-" + [guid]::NewGuid().ToString("N"))
     $hasData = (Test-Path $portableData) -and (-not $NoClean)
     if ($hasData) { Move-Item $portableData $stash -Force }
 

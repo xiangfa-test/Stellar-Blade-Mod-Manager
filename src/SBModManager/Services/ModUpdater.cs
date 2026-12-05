@@ -159,7 +159,7 @@ public static class ModUpdater
             }
             replacement.GroupKey = ModImporter.GroupKeyFor(replacement.Name, replacement.NexusModId);
 
-            await Task.Run(() =>
+            await Task.Run(() => Deployer.ExecuteSerialized(() =>
             {
                 if (wasEnabled) Deployer.Undeploy(record.Id);
 
@@ -185,9 +185,12 @@ public static class ModUpdater
                     {
                         progress?.Report("重新部署…");
                         var deployRes = Deployer.Deploy(replacement, gameDir, force: false);
-                        if (!deployRes.Success)
+                        if (!deployRes.Success &&
+                            deployRes.Conflicts.Count > 0 &&
+                            deployRes.Conflicts.All(c => string.Equals(c.OtherModName, "外部文件", StringComparison.Ordinal)))
                         {
-                            // Retry with force only if the conflict is external/expected, otherwise fail and roll back.
+                            // Retry with force ONLY when every conflict is a restored vanilla/external file,
+                            // never silently overwriting another managed mod.
                             deployRes = Deployer.Deploy(replacement, gameDir, force: true);
                         }
                         if (!deployRes.Success)
@@ -200,6 +203,7 @@ public static class ModUpdater
                     {
                         FileSafe.DeleteDirectoryForce(backupDir);
                     }
+                    return true;
                 }
                 catch (Exception ex)
                 {
@@ -231,7 +235,7 @@ public static class ModUpdater
                     }
                     throw;
                 }
-            }, ct).ConfigureAwait(false);
+            }), ct).ConfigureAwait(false);
 
             progress?.Report($"已更新「{replacement.Name}」到 {replacement.VersionLabel}");
             return replacement;

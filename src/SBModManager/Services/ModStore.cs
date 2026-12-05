@@ -13,6 +13,45 @@ public static class ModStore
 
     public const string MetaFileName = ".sbmm.json";
 
+    /// <summary>True for crash-leftover staging/backup folders created inside ModsRoot.</summary>
+    public static bool IsStagingFolderName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return true;
+        return name.StartsWith(".migrating-", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains(".bak-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Sweep stale staging/backup directories left behind by an interrupted update or migration.</summary>
+    public static void CleanupStaleStaging(TimeSpan? minAge = null)
+    {
+        var cutoff = DateTime.UtcNow - (minAge ?? TimeSpan.FromHours(1));
+        try
+        {
+            if (!Directory.Exists(AppPaths.ModsRoot)) return;
+            foreach (var dir in Directory.EnumerateDirectories(AppPaths.ModsRoot))
+            {
+                var name = Path.GetFileName(dir);
+                if (!IsStagingFolderName(name)) continue;
+                try
+                {
+                    if (Directory.GetLastWriteTimeUtc(dir) < cutoff)
+                    {
+                        FileSafe.DeleteDirectoryForce(dir);
+                        Log.Info("已清理残留的临时模组目录: " + name);
+                    }
+                }
+                catch
+                {
+                    // best effort
+                }
+            }
+        }
+        catch
+        {
+            // best effort
+        }
+    }
+
     public static List<ModRecord> LoadAll()
     {
         var result = new List<ModRecord>();
@@ -21,6 +60,8 @@ public static class ModStore
             Directory.CreateDirectory(AppPaths.ModsRoot);
             foreach (var dir in Directory.EnumerateDirectories(AppPaths.ModsRoot))
             {
+                var folderId = Path.GetFileName(dir);
+                if (IsStagingFolderName(folderId)) continue;
                 var meta = Path.Combine(dir, MetaFileName);
                 if (!File.Exists(meta)) continue;
                 try
@@ -30,7 +71,6 @@ public static class ModStore
                     {
                         // ModDir is derived from Id, so a drifted Id would point the record at a
                         // folder that no longer exists and deploying it would fail confusingly.
-                        var folderId = Path.GetFileName(dir);
                         if (!PathGuard.IsSafeSegment(folderId))
                         {
                             Log.Warn($"跳过非法模组目录名: {dir}");

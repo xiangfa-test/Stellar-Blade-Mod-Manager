@@ -32,7 +32,7 @@ public static class CrashExporter
 
                 if (!string.IsNullOrWhiteSpace(report.ReportPath) && File.Exists(report.ReportPath))
                 {
-                    AddFile(zip, report.ReportPath, "evidence/report.txt");
+                    AddRedactedTextFile(zip, report.ReportPath, "evidence/report.txt");
                 }
 
                 if (!string.IsNullOrWhiteSpace(report.WerReportPath) && Directory.Exists(report.WerReportPath))
@@ -72,7 +72,7 @@ public static class CrashExporter
                 var managerLog = CurrentManagerLog();
                 if (managerLog is not null)
                 {
-                    AddFile(zip, managerLog, "manager-logs/" + Path.GetFileName(managerLog));
+                    AddRedactedTextFile(zip, managerLog, "manager-logs/" + Path.GetFileName(managerLog));
                 }
             }
 
@@ -95,11 +95,11 @@ public static class CrashExporter
             .AppendLine($"结论: {report.Summary}")
             .AppendLine($"异常代码: {report.ExceptionCode}")
             .AppendLine($"出错模块: {report.FaultModule}")
-            .AppendLine($"WER 报告: {report.WerReportPath ?? "(无)"}")
-            .AppendLine($"崩溃转储: {report.DumpPath ?? "(无)"}")
+            .AppendLine($"WER 报告: {RedactUserPath(report.WerReportPath) ?? "(无)"}")
+            .AppendLine($"崩溃转储: {RedactUserPath(report.DumpPath) ?? "(无)"}")
             .AppendLine()
             .AppendLine("=== 分析 ===")
-            .AppendLine(report.Analysis)
+            .AppendLine(RedactText(report.Analysis))
             .ToString();
 
     private static string BuildEnvironmentText()
@@ -175,7 +175,7 @@ public static class CrashExporter
                 sb.AppendLine($"同名文件冲突链: {report.ConflictFileCount}");
                 foreach (var chain in report.Chains.Take(20))
                 {
-                    sb.AppendLine($"  {chain.TargetPath} <- {chain.ChainText}");
+                    sb.AppendLine($"  {RedactUserPath(chain.TargetPath)} <- {chain.ChainText}");
                 }
             }
         }
@@ -185,6 +185,41 @@ public static class CrashExporter
         }
 
         return sb.ToString();
+    }
+
+    private static void AddRedactedTextFile(ZipArchive zip, string sourcePath, string entryName)
+    {
+        try
+        {
+            var text = FileSafe.ReadAllTextWithRetry(sourcePath);
+            WriteText(zip, entryName, RedactText(text));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"脱敏打包文本失败 {sourcePath}: {ex.Message}");
+        }
+    }
+
+    internal static string RedactText(string? content)
+    {
+        if (string.IsNullOrEmpty(content)) return "";
+        var text = content;
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localApp))
+        {
+            text = text.Replace(localApp, "%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase);
+        }
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(userProfile))
+        {
+            text = text.Replace(userProfile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        }
+        // Defensively scrub any accidental API key / DPAPI blob / query-token leak in logs.
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"(?i)(dpapi:[A-Za-z0-9+/=]{16,}|(?:apikey|api_key|key)\s*[=:]\s*[A-Za-z0-9_\-\+/=]{12,})",
+            "[REDACTED]");
+        return text;
     }
 
     private static string? RedactUserPath(string? path)

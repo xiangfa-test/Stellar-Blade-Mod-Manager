@@ -26,13 +26,13 @@ public static class ModImporter
         try
         {
             Directory.CreateDirectory(tempRoot);
-            var err = ArchiveService.Extract(path, tempRoot);
+            var err = await Task.Run(() => ArchiveService.Extract(path, tempRoot)).ConfigureAwait(false);
             if (err is not null) return new ImportResult { Error = err };
 
             var sourceRoot = tempRoot;
-            if (FomodInstaller.IsFomod(tempRoot))
+            if (await Task.Run(() => FomodInstaller.IsFomod(tempRoot)).ConfigureAwait(false))
             {
-                var config = FomodInstaller.Load(tempRoot);
+                var config = await Task.Run(() => FomodInstaller.Load(tempRoot)).ConfigureAwait(false);
                 if (config is null || !config.HasChoices)
                 {
                     Log.Info("检测到 FOMOD（没有可选步骤），按整个压缩包导入");
@@ -51,7 +51,7 @@ public static class ModImporter
 
                     fomodStage = Path.Combine(AppPaths.TempRoot, "fomod-" + Guid.NewGuid().ToString("N")[..8]);
                     Directory.CreateDirectory(fomodStage);
-                    var copied = FomodInstaller.Apply(tempRoot, fomodStage, selected, config);
+                    var copied = await Task.Run(() => FomodInstaller.Apply(tempRoot, fomodStage, selected, config)).ConfigureAwait(false);
                     Log.Info($"FOMOD: 选择 {selected.Count} 项，复制 {copied} 个文件");
                     if (copied > 0)
                     {
@@ -60,7 +60,8 @@ public static class ModImporter
                 }
             }
 
-            return ImportDirectory(sourceRoot, Path.GetFileNameWithoutExtension(path), path, move: false);
+            var finalSourceRoot = sourceRoot;
+            return await Task.Run(() => ImportDirectory(finalSourceRoot, Path.GetFileNameWithoutExtension(path), path, move: false)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -585,7 +586,7 @@ public static class ModImporter
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return;
         try
         {
-            Directory.Delete(dir, recursive: true);
+            FileSafe.DeleteDirectoryForce(dir);
         }
         catch (Exception ex)
         {

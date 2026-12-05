@@ -29,6 +29,7 @@ public sealed partial class ModsPage
 
     private void UpdateDetails(ModItem? item)
     {
+        _detailItem = item;
         if (item is null)
         {
             DetailsEmpty.Visibility = Visibility.Visible;
@@ -107,7 +108,7 @@ public sealed partial class ModsPage
             ? Localization.T("已忽略此模组的更新提示")
             : item.Record.UpdateAvailable
             ? string.Format(Localization.T("可更新: {0} → {1}"),
-                item.Record.VersionLabel, item.Record.LatestVersion)
+                item.VersionLabel, item.Record.LatestVersion)
             : (item.Record.LastCheckedAt is { } checkedAt
                 ? string.Format(Localization.T("已是最新（检查于 {0}）"),
                     checkedAt.LocalDateTime.ToString("MM-dd HH:mm"))
@@ -150,7 +151,7 @@ public sealed partial class ModsPage
 
     private void OpenModDir_Click(object sender, RoutedEventArgs e)
     {
-        if (ModList.SelectedItem is ModItem item)
+        if (_detailItem is ModItem item)
         {
             GameLocator.OpenFolder(item.Record.ModDir);
         }
@@ -165,13 +166,16 @@ public sealed partial class ModsPage
         {
         if (_suppressVersionChange) return;
         if (VersionBox.SelectedItem is not ModItem selected) return;
-        if (ModList.SelectedItem is ModItem current && current.Record.Id == selected.Record.Id) return;
+        if (_detailItem is ModItem current && current.Record.Id == selected.Record.Id) return;
 
         if (!selected.Enabled)
         {
             await SetModEnabledAsync(selected, true);
         }
-        ModList.SelectedItem = selected;
+        if (!IsMultiSelect)
+        {
+            ModList.SelectedItem = selected;
+        }
         UpdateDetails(selected);
         }
         catch (Exception ex)
@@ -184,7 +188,7 @@ public sealed partial class ModsPage
     {
         try
         {
-        if (ModList.SelectedItem is not ModItem item)
+        if (_detailItem is not ModItem item)
         {
             ShowMessage(InfoBarSeverity.Warning, Localization.T("未选择模组"), Localization.T("先在左侧选择一个模组。"));
             return;
@@ -403,7 +407,7 @@ public sealed partial class ModsPage
     {
         try
         {
-            if (ModList.SelectedItem is not ModItem item) return;
+            if (_detailItem is not ModItem item) return;
             var previews = item.Record.PreviewImages.Count > 0
                 ? item.Record.PreviewImages
                 : (string.IsNullOrWhiteSpace(item.Record.PreviewImage) ? new List<string>() : new List<string> { item.Record.PreviewImage });

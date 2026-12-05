@@ -388,7 +388,7 @@ public static class CrashAnalyzer
                 .AppendLine()
                 .AppendLine(report.Analysis)
                 .ToString();
-            File.WriteAllText(path, text, Encoding.UTF8);
+            FileSafe.WriteAllText(path, text);
             return path;
         }
         catch (Exception ex)
