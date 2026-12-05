@@ -27,25 +27,25 @@ public static partial class SelfTest
             return fallback;
         }
 
-        var result = fallback;
-        using var finished = new ManualResetEventSlim(false);
-        queue.TryEnqueue(() =>
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!queue.TryEnqueue(() =>
         {
             try
             {
-                result = action();
+                tcs.TrySetResult(action());
             }
             catch (Exception ex)
             {
                 Log.Warn("自检：界面检查失败 " + ex.Message);
+                tcs.TrySetResult(fallback);
             }
-            finally
-            {
-                finished.Set();
-            }
-        });
-        finished.Wait(TimeSpan.FromSeconds(10));
-        return result;
+        }))
+        {
+            Log.Warn("自检：UI 线程队列不可用，跳过需要界面控件的检查");
+            return fallback;
+        }
+
+        return tcs.Task.Wait(TimeSpan.FromSeconds(10)) ? tcs.Task.Result : fallback;
     }
 
     /// <summary>
@@ -54,25 +54,49 @@ public static partial class SelfTest
     /// loaded — which once deployed test paks into the player's real Steam install.
     /// Returns a reason string when the target is unsafe, or null when it is fine.
     /// </summary>
-    private static string? UnsafeGameDirReason(string? gameDir)
+    internal static string? UnsafeGameDirReason(string? gameDir)
     {
         if (string.IsNullOrWhiteSpace(gameDir)) return "游戏目录为空";
         if (Environment.GetEnvironmentVariable("SBMM_TEST_ALLOW_REAL_GAME") == "1") return null;
 
-        var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
-        var full = Path.GetFullPath(gameDir).TrimEnd(separators);
+        string full;
+        try
+        {
+            var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+            full = PathGuard.ResolveRealPath(gameDir).TrimEnd(separators);
+        }
+        catch (Exception ex)
+        {
+            return "游戏目录路径无效: " + ex.Message;
+        }
 
+        var seps = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
         foreach (var allowed in new[] { AppPaths.Root, Path.GetTempPath() })
         {
-            var root = Path.GetFullPath(allowed).TrimEnd(separators);
-            if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase) ||
-                full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            try
             {
-                return null;
+                var root = PathGuard.ResolveRealPath(allowed).TrimEnd(seps);
+                // Never allow deploying directly into AppPaths.Root or %TEMP% itself (even if inside _scratch).
+                if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "拒绝将自检目标设为数据目录或系统临时目录本身（" + full + "）";
+                }
+                if (full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+            catch
+            {
+                // skip malformed allowed root
             }
         }
 
-        if (full.Contains("_scratch", StringComparison.OrdinalIgnoreCase)) return null;
+        var segments = full.Split(seps, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Any(s => string.Equals(s, "_scratch", StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
 
         return "自检会真实部署/停用文件，拒绝在非测试目录上运行（" + full +
                "）；确需在真实目录运行请设置 SBMM_TEST_ALLOW_REAL_GAME=1";

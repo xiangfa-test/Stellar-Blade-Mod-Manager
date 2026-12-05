@@ -21,7 +21,7 @@ public static class Migrations
         {
             state.Config.LocalCollectionMigrated = true;
             configChanged = true;
-            if (CollectionInstaller.MigrateUntaggedToLocal() > 0)
+            if (CollectionInstaller.MigrateUntaggedToLocal(state) > 0)
             {
                 libraryChanged = true;
             }
@@ -32,7 +32,7 @@ public static class Migrations
         {
             state.Config.GameRootOverlayMigrated = true;
             configChanged = true;
-            if (ModImporter.MigrateGameRootOverlays() > 0)
+            if (ModImporter.MigrateGameRootOverlays(state) > 0)
             {
                 libraryChanged = true;
             }
@@ -42,7 +42,7 @@ public static class Migrations
         {
             state.Config.GameRootOverlayMigratedV2 = true;
             configChanged = true;
-            if (ModImporter.MigrateGameRootOverlaysV2() > 0)
+            if (ModImporter.MigrateGameRootOverlaysV2(state) > 0)
             {
                 libraryChanged = true;
             }
@@ -75,7 +75,10 @@ public static class Migrations
         {
             state.Config.CnsMetadataMigrated = true;
             configChanged = true;
-            CnsAnalyzer.MigrateMetadata();
+            if (CnsAnalyzer.MigrateMetadata(state) > 0)
+            {
+                libraryChanged = true;
+            }
         }
 
         if (configChanged)

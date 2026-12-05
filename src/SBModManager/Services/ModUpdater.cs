@@ -118,7 +118,7 @@ public static class ModUpdater
 
         progress?.Report("获取下载地址…");
         var uri = await NexusService.GetDownloadLinkAsync(domain, record.NexusModId.Value, latest.FileId,
-            apiKeyForLinks ?? apiKey, null, null);
+            apiKeyForLinks ?? apiKey, null, null, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(uri))
         {
             throw new InvalidOperationException("Nexus 没有返回下载地址（免费账号通常需要带授权 key 的链接，或先手动下载）。");
@@ -129,9 +129,9 @@ public static class ModUpdater
         var downloaded = Path.Combine(AppPaths.TempRoot, $"update-{record.Id}-{latest.FileId}.zip");
         try
         {
-            await GitHubService.DownloadAsync(uri, downloaded, ct: ct);
+            await GitHubService.DownloadAsync(uri, downloaded, ct: ct).ConfigureAwait(false);
             progress?.Report("导入新版本…");
-            var imported = ModImporter.ImportArchive(downloaded);
+            var imported = await ModImporter.ImportArchiveAsync(downloaded, null).ConfigureAwait(false);
             if (imported.Mod is null) throw new InvalidOperationException(imported.Error ?? "导入失败。");
 
             var replacement = imported.Mod;
@@ -149,7 +149,8 @@ public static class ModUpdater
             replacement.NexusFileId = latest.FileId;
             if (!string.IsNullOrWhiteSpace(latest.Version)) replacement.Version = latest.Version;
 
-            var pageInfo = await NexusService.GetModInfoAsync(domain, record.NexusModId.Value, apiKey, ct);
+            var pageInfo = await NexusService.GetModInfoAsync(domain, record.NexusModId.Value, apiKey, ct)
+                .ConfigureAwait(false);
             if (pageInfo is { } info)
             {
                 if (!string.IsNullOrWhiteSpace(info.Name)) replacement.Name = info.Name.Trim();
@@ -158,52 +159,86 @@ public static class ModUpdater
             }
             replacement.GroupKey = ModImporter.GroupKeyFor(replacement.Name, replacement.NexusModId);
 
-            if (wasEnabled) Deployer.Undeploy(record.Id);
-
-            var oldDir = AppPaths.ModDir(record.Id);
-            var newDir = AppPaths.ModDir(replacement.Id);
-            try
+            await Task.Run(() =>
             {
-                if (Directory.Exists(oldDir)) Directory.Delete(oldDir, recursive: true);
-                Directory.CreateDirectory(oldDir);
-                foreach (var file in Directory.EnumerateFiles(newDir, "*", SearchOption.AllDirectories))
+                if (wasEnabled) Deployer.Undeploy(record.Id);
+
+                var oldDir = PathGuard.EnsureUnderRoot(AppPaths.ModsRoot, AppPaths.ModDir(record.Id), "ModUpdater oldDir");
+                var newDir = PathGuard.EnsureUnderRoot(AppPaths.ModsRoot, AppPaths.ModDir(replacement.Id), "ModUpdater newDir");
+                var backupDir = oldDir + ".bak-" + Guid.NewGuid().ToString("N")[..6];
+                var swapped = false;
+
+                try
                 {
-                    var rel = Path.GetRelativePath(newDir, file);
-                    var target = Path.Combine(oldDir, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    File.Move(file, target);
+                    if (Directory.Exists(oldDir))
+                    {
+                        Directory.Move(oldDir, backupDir);
+                    }
+                    Directory.Move(newDir, oldDir);
+                    swapped = true;
+
+                    replacement.Id = record.Id;
+                    ModStore.Save(replacement);
+                    state.ReloadLibrary();
+
+                    if (wasEnabled)
+                    {
+                        progress?.Report("重新部署…");
+                        var deployRes = Deployer.Deploy(replacement, gameDir, force: false);
+                        if (!deployRes.Success)
+                        {
+                            // Retry with force only if the conflict is external/expected, otherwise fail and roll back.
+                            deployRes = Deployer.Deploy(replacement, gameDir, force: true);
+                        }
+                        if (!deployRes.Success)
+                        {
+                            throw new InvalidOperationException("新版本重新部署失败: " + (deployRes.Error ?? "未知错误"));
+                        }
+                    }
+
+                    if (Directory.Exists(backupDir))
+                    {
+                        FileSafe.DeleteDirectoryForce(backupDir);
+                    }
                 }
-                Directory.Delete(newDir, recursive: true);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("替换模组目录失败: " + ex.Message);
-                throw;
-            }
-
-            replacement.Id = record.Id;
-            ModStore.Save(replacement);
-            state.ReloadLibrary();
-
-            if (wasEnabled)
-            {
-                progress?.Report("重新部署…");
-                Deployer.Deploy(replacement, gameDir, force: true);
-            }
+                catch (Exception ex)
+                {
+                    Log.Warn("替换模组目录失败，尝试回滚: " + ex.Message);
+                    try
+                    {
+                        if (swapped && Directory.Exists(oldDir))
+                        {
+                            FileSafe.DeleteDirectoryForce(oldDir);
+                        }
+                        if (Directory.Exists(backupDir) && !Directory.Exists(oldDir))
+                        {
+                            Directory.Move(backupDir, oldDir);
+                        }
+                        if (Directory.Exists(newDir))
+                        {
+                            FileSafe.DeleteDirectoryForce(newDir);
+                        }
+                        state.ReloadLibrary();
+                        if (wasEnabled)
+                        {
+                            var restored = state.Library.FirstOrDefault(m => m.Id == record.Id);
+                            if (restored is not null) Deployer.Deploy(restored, gameDir, force: true);
+                        }
+                    }
+                    catch (Exception rollbackEx)
+                    {
+                        Log.Error("更新失败后回滚原模组失败", rollbackEx);
+                    }
+                    throw;
+                }
+            }, ct).ConfigureAwait(false);
 
             progress?.Report($"已更新「{replacement.Name}」到 {replacement.VersionLabel}");
             return replacement;
         }
         finally
         {
-            try
-            {
-                if (File.Exists(downloaded)) File.Delete(downloaded);
-            }
-            catch
-            {
-                // ignore
-            }
+            ResumableDownloader.CleanupArtifacts(downloaded);
         }
     }
 }

@@ -21,14 +21,14 @@ public static class CrashAnalyzer
         ("e06d7363", "C++ 异常", "未捕获的 C++ 异常，常由模组或 UE4SS 插件抛出。"),
         ("c0000409", "栈缓冲区溢出", "安全校验失败，可能是注入或反作弊冲突。"),
         ("c0000420", "断言失败", "游戏断言失败，通常是资源缺失或版本不匹配。"),
-        ("d1", "驱动相关异常", "显卡驱动或覆盖层（RTSS/Afterburner）冲突。"),
+        ("000000d1", "驱动相关异常", "显卡驱动或覆盖层（RTSS/Afterburner）冲突。"),
     };
 
     public static CrashReport? Build(DateTimeOffset since, int? exitCode)
     {
         var wer = FindWerReport(since);
         var dump = FindDump(since);
-        var logTail = ReadGameLogTail();
+        var logTail = ReadGameLogTail(since);
 
         var code = wer?.ExceptionCode ?? "";
         var module = wer?.FaultModule ?? "";
@@ -47,9 +47,12 @@ public static class CrashAnalyzer
             return null;
         }
 
+        var normalizedCode = code.Trim().TrimStart('0', 'x', 'X');
         var analysis = new StringBuilder();
         var known = KnownCodes.FirstOrDefault(k =>
-            !string.IsNullOrEmpty(code) && code.Contains(k.Code, StringComparison.OrdinalIgnoreCase));
+            !string.IsNullOrEmpty(code) &&
+            (string.Equals(code.Trim(), k.Code, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(normalizedCode, k.Code.TrimStart('0'), StringComparison.OrdinalIgnoreCase)));
         if (!string.IsNullOrEmpty(known.Meaning))
         {
             analysis.AppendLine($"异常代码：0x{code} — {known.Meaning}");
@@ -162,11 +165,16 @@ public static class CrashAnalyzer
                     var reportFile = Path.Combine(dir.FullName, "Report.wer");
                     if (!File.Exists(reportFile)) continue;
 
+                    var appName = "";
                     var code = "";
                     var module = "";
                     foreach (var line in ReadWerLines(reportFile))
                     {
-                        if (line.StartsWith("ExceptionCode=", StringComparison.OrdinalIgnoreCase))
+                        if (line.StartsWith("AppName=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            appName = line[(line.IndexOf('=') + 1)..].Trim();
+                        }
+                        else if (line.StartsWith("ExceptionCode=", StringComparison.OrdinalIgnoreCase))
                         {
                             code = line[(line.IndexOf('=') + 1)..].Trim();
                         }
@@ -174,6 +182,14 @@ public static class CrashAnalyzer
                         {
                             module = line[(line.IndexOf('=') + 1)..].Trim();
                         }
+                    }
+
+                    if (!string.IsNullOrEmpty(appName) &&
+                        !appName.Equals("SB.exe", StringComparison.OrdinalIgnoreCase) &&
+                        !appName.Equals("SB-Win64-Shipping.exe", StringComparison.OrdinalIgnoreCase) &&
+                        !appName.Contains("StellarBlade", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
                     }
 
                     return new WerInfo { Path = dir.FullName, ExceptionCode = code, FaultModule = module };
@@ -258,23 +274,38 @@ public static class CrashAnalyzer
         }
     }
 
-    private static string ReadGameLogTail()
+    private static string ReadGameLogTail(DateTimeOffset since)
     {
         try
         {
             var candidates = new List<string>();
+            var localLogs = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SB", "Saved", "Logs");
+            candidates.Add(Path.Combine(localLogs, "SB.log"));
+            candidates.Add(Path.Combine(localLogs, "SB-Win64-Shipping.log"));
+
             var gameDir = AppServices.State.GameDir;
             if (gameDir is not null)
             {
                 candidates.Add(Path.Combine(gameDir, "SB", "Saved", "Logs", "SB.log"));
                 candidates.Add(Path.Combine(gameDir, "SB", "Saved", "Logs", "SB-Win64-Shipping.log"));
+                candidates.Add(Path.Combine(gameDir, "SB", "Binaries", "Win64", "ue4ss", "UE4SS.log"));
                 candidates.Add(Path.Combine(gameDir, "SB", "Binaries", "Win64", "UE4SS.log"));
             }
 
-            var log = candidates.FirstOrDefault(File.Exists);
+            // Only consider logs actually modified during or after this game session so stale
+            // "Fatal error" lines from a previous day never trigger false crash popups on clean exit.
+            var cutoff = since.LocalDateTime.AddMinutes(-2);
+            var log = candidates
+                .Where(File.Exists)
+                .Select(p => new FileInfo(p))
+                .Where(f => f.LastWriteTime >= cutoff)
+                .OrderByDescending(f => f.LastWriteTime)
+                .FirstOrDefault()?.FullName;
             if (log is null) return "";
 
-            var lines = File.ReadAllLines(log);
+            var lines = ReadTailLines(log, maxBytes: 64 * 1024);
             var relevant = lines
                 .Where(l => l.Contains("Error", StringComparison.OrdinalIgnoreCase) ||
                             l.Contains("Fatal", StringComparison.OrdinalIgnoreCase) ||
@@ -290,6 +321,17 @@ public static class CrashAnalyzer
             Log.Warn("读取游戏日志失败: " + ex.Message);
             return "";
         }
+    }
+
+    private static string[] ReadTailLines(string path, int maxBytes)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (stream.Length > maxBytes)
+        {
+            stream.Seek(-maxBytes, SeekOrigin.End);
+        }
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd().Replace("\r\n", "\n").Split('\n');
     }
 
     private static List<string> AnalyzeMods()

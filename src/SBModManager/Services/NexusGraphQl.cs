@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -12,7 +13,10 @@ public static class NexusGraphQl
 {
     private const string Endpoint = "https://api.nexusmods.com/v2/graphql";
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(2) };
+    private static HttpClient Http => HttpClients.General;
+
+    private static readonly ConcurrentDictionary<string, string> GameIdCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private const string SearchQuery = """
         query($filter: ModsFilter, $sort: [ModsSort!], $count: Int) {
@@ -37,7 +41,7 @@ public static class NexusGraphQl
         """;
 
     public static async Task<List<NexusModSummary>> SearchAsync(string domain, string? tag, string? text,
-        string sortField, int count, CancellationToken ct = default)
+        string sortField, int count, CancellationToken ct = default, string adultFilter = "include")
     {
         var filter = new Dictionary<string, object>
         {
@@ -50,6 +54,14 @@ public static class NexusGraphQl
         if (!string.IsNullOrWhiteSpace(text))
         {
             filter["name"] = new { value = text, op = "WILDCARD" };
+        }
+        if (string.Equals(adultFilter, "exclude", StringComparison.OrdinalIgnoreCase))
+        {
+            filter["adultContent"] = new { value = false };
+        }
+        else if (string.Equals(adultFilter, "only", StringComparison.OrdinalIgnoreCase))
+        {
+            filter["adultContent"] = new { value = true };
         }
 
         var sortKey = sortField switch
@@ -151,25 +163,29 @@ public static class NexusGraphQl
         var result = new List<NexusFileInfo>();
         try
         {
-            var gameRoot = await PostAsync(new
+            if (!GameIdCache.TryGetValue(domain, out var gameId) || string.IsNullOrWhiteSpace(gameId))
             {
-                query = GameQuery,
-                variables = new Dictionary<string, object> { ["domain"] = domain },
-            }, ct).ConfigureAwait(false);
+                var gameRoot = await PostAsync(new
+                {
+                    query = GameQuery,
+                    variables = new Dictionary<string, object> { ["domain"] = domain },
+                }, ct).ConfigureAwait(false);
 
-            if (!gameRoot.TryGetProperty("data", out var gameData) ||
-                gameData.ValueKind != JsonValueKind.Object ||
-                !gameData.TryGetProperty("game", out var game) ||
-                game.ValueKind != JsonValueKind.Object)
-            {
-                return result;
-            }
+                if (!gameRoot.TryGetProperty("data", out var gameData) ||
+                    gameData.ValueKind != JsonValueKind.Object ||
+                    !gameData.TryGetProperty("game", out var game) ||
+                    game.ValueKind != JsonValueKind.Object)
+                {
+                    return result;
+                }
 
-            var gameId = GetIdString(game, "id");
-            if (string.IsNullOrWhiteSpace(gameId))
-            {
-                Log.Warn("读取游戏 ID 失败，无法获取文件列表");
-                return result;
+                gameId = GetIdString(game, "id");
+                if (string.IsNullOrWhiteSpace(gameId))
+                {
+                    Log.Warn("读取游戏 ID 失败，无法获取文件列表");
+                    return result;
+                }
+                GameIdCache[domain] = gameId;
             }
 
             var root = await PostAsync(new
@@ -201,7 +217,7 @@ public static class NexusGraphQl
                 });
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("读取模组文件列表失败: " + ex.Message);
         }
@@ -222,7 +238,7 @@ public static class NexusGraphQl
                 foreach (var tag in mod.Tags) tags.Add(tag);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("读取标签列表失败: " + ex.Message);
         }
@@ -236,7 +252,6 @@ public static class NexusGraphQl
         {
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"),
         };
-        request.Headers.UserAgent.ParseAdd("SBModManager/1.13");
         request.Headers.Accept.ParseAdd("application/json");
 
         using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
@@ -247,7 +262,8 @@ public static class NexusGraphQl
         }
 
         using var doc = JsonDocument.Parse(body);
-        if (doc.RootElement.TryGetProperty("errors", out var errors))
+        if (doc.RootElement.TryGetProperty("errors", out var errors) &&
+            errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0)
         {
             throw new InvalidOperationException("Nexus GraphQL: " + Trim(errors.ToString()));
         }

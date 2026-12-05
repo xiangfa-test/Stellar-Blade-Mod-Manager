@@ -10,55 +10,82 @@ namespace SBModManager.Services;
 /// </summary>
 public static class CrashExporter
 {
+    /// <summary>Cap single dump file bundled into a crash zip so gigabyte full dumps don't freeze export.</summary>
+    private const long MaxDumpBytes = 64L * 1024 * 1024;
+
     public static string Export(CrashReport report)
     {
         var dir = Path.Combine(AppPaths.Root, "crashes");
         Directory.CreateDirectory(dir);
         var zipPath = Path.Combine(dir, $"crash-export-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
-        if (File.Exists(zipPath)) File.Delete(zipPath);
+        var tempZip = zipPath + ".tmp-" + Guid.NewGuid().ToString("N")[..6];
 
-        using var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-
-        WriteText(zip, "report.txt", BuildReportText(report));
-        WriteText(zip, "disclaimer.txt",
-            "本报告由「剑星 MOD 管理器」自动生成，仅针对已知可能的崩溃原因做初步评估，" +
-            "不能完全确定问题所在，也不构成官方结论。" + Environment.NewLine +
-            "请结合报告内容自行判断，或附上本压缩包反馈给模组作者。" + Environment.NewLine);
-
-        if (!string.IsNullOrWhiteSpace(report.ReportPath) && File.Exists(report.ReportPath))
+        try
         {
-            AddFile(zip, report.ReportPath, "evidence/report.txt");
-        }
-
-        if (!string.IsNullOrWhiteSpace(report.WerReportPath) && Directory.Exists(report.WerReportPath))
-        {
-            foreach (var file in Directory.EnumerateFiles(report.WerReportPath))
+            using (var zip = ZipFile.Open(tempZip, ZipArchiveMode.Create))
             {
-                AddFile(zip, file, "evidence/wer/" + Path.GetFileName(file));
+                WriteText(zip, "report.txt", BuildReportText(report));
+                WriteText(zip, "disclaimer.txt",
+                    "本报告由「剑星 MOD 管理器」自动生成，仅针对已知可能的崩溃原因做初步评估，" +
+                    "不能完全确定问题所在，也不构成官方结论。" + Environment.NewLine +
+                    "请结合报告内容自行判断，或附上本压缩包反馈给模组作者。" + Environment.NewLine);
+
+                if (!string.IsNullOrWhiteSpace(report.ReportPath) && File.Exists(report.ReportPath))
+                {
+                    AddFile(zip, report.ReportPath, "evidence/report.txt");
+                }
+
+                if (!string.IsNullOrWhiteSpace(report.WerReportPath) && Directory.Exists(report.WerReportPath))
+                {
+                    foreach (var file in Directory.EnumerateFiles(report.WerReportPath))
+                    {
+                        AddFile(zip, file, "evidence/wer/" + Path.GetFileName(file));
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(report.DumpPath) && File.Exists(report.DumpPath))
+                {
+                    var dumpLen = new FileInfo(report.DumpPath).Length;
+                    if (dumpLen <= MaxDumpBytes)
+                    {
+                        AddFile(zip, report.DumpPath, "evidence/dump/" + Path.GetFileName(report.DumpPath));
+                    }
+                    else
+                    {
+                        WriteText(zip, "evidence/dump/OMITTED.txt",
+                            $"转储文件过大（{dumpLen / (1024.0 * 1024.0):F1} MB > 64 MB），未自动打包，本地路径：{RedactUserPath(report.DumpPath)}");
+                    }
+                }
+
+                var addedLogEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (logPath, entryName) in GameLogs())
+                {
+                    if (addedLogEntries.Add(entryName))
+                    {
+                        AddFile(zip, logPath, "evidence/game-logs/" + entryName);
+                    }
+                }
+
+                WriteText(zip, "environment.txt", BuildEnvironmentText());
+                WriteText(zip, "mods.txt", BuildModsText());
+
+                var managerLog = CurrentManagerLog();
+                if (managerLog is not null)
+                {
+                    AddFile(zip, managerLog, "manager-logs/" + Path.GetFileName(managerLog));
+                }
             }
-        }
 
-        if (!string.IsNullOrWhiteSpace(report.DumpPath) && File.Exists(report.DumpPath))
+            FileSafe.ClearReadOnly(zipPath);
+            File.Move(tempZip, zipPath, overwrite: true);
+            Log.Info("崩溃报告已导出: " + zipPath);
+            return zipPath;
+        }
+        catch
         {
-            AddFile(zip, report.DumpPath, "evidence/dump/" + Path.GetFileName(report.DumpPath));
+            try { FileSafe.DeleteFileForce(tempZip); } catch { /* ignore */ }
+            throw;
         }
-
-        foreach (var log in GameLogs())
-        {
-            AddFile(zip, log, "evidence/game-logs/" + Path.GetFileName(log));
-        }
-
-        WriteText(zip, "environment.txt", BuildEnvironmentText());
-        WriteText(zip, "mods.txt", BuildModsText());
-
-        var managerLog = CurrentManagerLog();
-        if (managerLog is not null)
-        {
-            AddFile(zip, managerLog, "manager-logs/" + Path.GetFileName(managerLog));
-        }
-
-        Log.Info("崩溃报告已导出: " + zipPath);
-        return zipPath;
     }
 
     private static string BuildReportText(CrashReport report)
@@ -83,8 +110,8 @@ public static class CrashExporter
         sb.AppendLine($"管理器版本: {AppUpdater.CurrentVersion}");
         sb.AppendLine($"系统: {Environment.OSVersion}");
         sb.AppendLine($"64 位进程: {Environment.Is64BitProcess}");
-        sb.AppendLine($"游戏目录: {state.GameDir ?? "(未设置)"}");
-        sb.AppendLine($"数据目录: {AppPaths.Root}");
+        sb.AppendLine($"游戏目录: {RedactUserPath(state.GameDir) ?? "(未设置)"}");
+        sb.AppendLine($"数据目录: {RedactUserPath(AppPaths.Root)}");
         sb.AppendLine($"已启用模组: {state.Library.Count(m => state.IsEnabled(m.Id))} / {state.Library.Count}");
         sb.AppendLine();
         sb.AppendLine("=== 游戏 ===");
@@ -160,8 +187,41 @@ public static class CrashExporter
         return sb.ToString();
     }
 
-    private static IEnumerable<string> GameLogs()
+    private static string? RedactUserPath(string? path)
     {
+        if (string.IsNullOrWhiteSpace(path)) return path;
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localApp) && path.StartsWith(localApp, StringComparison.OrdinalIgnoreCase))
+        {
+            return "%LOCALAPPDATA%" + path[localApp.Length..];
+        }
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(userProfile) && path.StartsWith(userProfile, StringComparison.OrdinalIgnoreCase))
+        {
+            return "%USERPROFILE%" + path[userProfile.Length..];
+        }
+        return path;
+    }
+
+    private static IEnumerable<(string Path, string EntryName)> GameLogs()
+    {
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var localLogsDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SB", "Saved", "Logs");
+        if (Directory.Exists(localLogsDir))
+        {
+            foreach (var log in Directory.EnumerateFiles(localLogsDir, "*.log")
+                         .OrderByDescending(File.GetLastWriteTimeUtc).Take(4))
+            {
+                if (seenPaths.Add(Path.GetFullPath(log)))
+                {
+                    yield return (log, "local-" + Path.GetFileName(log));
+                }
+            }
+        }
+
         var gameDir = AppServices.State.GameDir;
         if (gameDir is null) yield break;
 
@@ -169,20 +229,27 @@ public static class CrashExporter
                  {
                      @"SB\Saved\Logs\SB.log",
                      @"SB\Saved\Logs\SB-Win64-Shipping.log",
-                     @"SB\Saved\Logs\SB-Win64-Shipping-backup-2024.01.01-00.00.00.log",
+                     @"SB\Binaries\Win64\ue4ss\UE4SS.log",
                      @"SB\Binaries\Win64\UE4SS.log",
                  })
         {
             var path = Path.Combine(gameDir, rel);
-            if (File.Exists(path)) yield return path;
+            if (File.Exists(path) && seenPaths.Add(Path.GetFullPath(path)))
+            {
+                yield return (path, Path.GetFileName(path));
+            }
         }
 
         var logsDir = Path.Combine(gameDir, "SB", "Saved", "Logs");
         if (Directory.Exists(logsDir))
         {
-            foreach (var log in Directory.EnumerateFiles(logsDir, "*.log").Take(4))
+            foreach (var log in Directory.EnumerateFiles(logsDir, "*.log")
+                         .OrderByDescending(File.GetLastWriteTimeUtc).Take(4))
             {
-                yield return log;
+                if (seenPaths.Add(Path.GetFullPath(log)))
+                {
+                    yield return (log, Path.GetFileName(log));
+                }
             }
         }
     }
@@ -214,7 +281,11 @@ public static class CrashExporter
     {
         try
         {
-            zip.CreateEntryFromFile(path, entryName, CompressionLevel.Optimal);
+            // Open with FileShare.ReadWrite so active game/manager logs never fail with sharing violations.
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var entry = zip.CreateEntry(entryName, CompressionLevel.Optimal);
+            using var output = entry.Open();
+            input.CopyTo(output);
         }
         catch (Exception ex)
         {

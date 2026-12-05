@@ -12,33 +12,47 @@ namespace SBModManager.Ui;
 /// </summary>
 public static class InfoBarAnimation
 {
-    private static readonly ConditionalWeakTable<InfoBar, object> Attached = new();
+    private sealed class AnimState
+    {
+        public int Generation;
+        public Storyboard? ActiveHide;
+    }
+
+    private static readonly ConditionalWeakTable<InfoBar, AnimState> States = new();
 
     public static void Show(InfoBar? bar)
     {
         if (bar is null) return;
-        Attach(bar);
+        var state = Attach(bar);
+        state.Generation++;
+        state.ActiveHide?.Stop();
+        state.ActiveHide = null;
         bar.IsOpen = true;
         FadeIn(bar, -14, 260);
     }
 
-    private static void Attach(InfoBar bar)
+    private static AnimState Attach(InfoBar bar)
     {
-        if (!Attached.TryAdd(bar, new object())) return;
+        if (States.TryGetValue(bar, out var existing)) return existing;
+        var state = new AnimState();
+        States.Add(bar, state);
 
         // The InfoBar closes itself when the X is pressed. Reopen on the next tick so the
         // internal close has settled, then animate the exit and close for real.
         bar.CloseButtonClick += (_, _) =>
         {
+            var gen = state.Generation;
             bar.DispatcherQueue.TryEnqueue(() =>
             {
+                if (state.Generation != gen) return;
                 bar.IsOpen = true;
-                Hide(bar);
+                Hide(bar, state, gen);
             });
         };
+        return state;
     }
 
-    private static void Hide(InfoBar bar)
+    private static void Hide(InfoBar bar, AnimState state, int gen)
     {
         var transform = bar.RenderTransform as TranslateTransform ?? new TranslateTransform();
         bar.RenderTransform = transform;
@@ -68,6 +82,8 @@ public static class InfoBarAnimation
         storyboard.Children.Add(slide);
         storyboard.Completed += (_, _) =>
         {
+            if (state.Generation != gen) return;
+            state.ActiveHide = null;
             bar.IsOpen = false;
             // Reset for the next notification.
             bar.Opacity = 1;
@@ -76,6 +92,7 @@ public static class InfoBarAnimation
                 reset.Y = 0;
             }
         };
+        state.ActiveHide = storyboard;
         storyboard.Begin();
     }
 

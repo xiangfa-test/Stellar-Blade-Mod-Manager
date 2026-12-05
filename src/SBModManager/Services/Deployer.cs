@@ -41,48 +41,62 @@ public static class Deployer
 
         foreach (var rel in mod.Files)
         {
-            var src = Path.Combine(modRoot, rel);
+            var src = PathGuard.CombineUnderRoot(modRoot, rel, "mod source file");
+            if (mod.Type == ModType.IniTweak)
+            {
+                var iniName = Path.GetFileName(rel);
+                if (!PathGuard.IsSafeSegment(iniName))
+                {
+                    throw new InvalidOperationException("非法 INI 文件名: " + rel);
+                }
+                var iniTarget = PathGuard.CombineUnderRoot(AppPaths.GameConfigDir, iniName, "IniTweak target");
+                list.Add((src, iniTarget));
+                continue;
+            }
+
             string targetRel;
             switch (mod.Type)
             {
                 case ModType.Pak:
-                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods",
-                        PakFileName(mod, Path.GetFileName(rel)));
+                    var pakName = PakFileName(mod, Path.GetFileName(rel));
+                    if (!PathGuard.IsSafeSegment(pakName))
+                    {
+                        throw new InvalidOperationException("非法 PAK 文件名: " + rel);
+                    }
+                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods", pakName);
                     break;
                 case ModType.Loose:
-                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods", mod.FolderName, rel);
+                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods", SafeFolderSegment(mod), rel);
                     break;
                 case ModType.Cns:
                     targetRel = Path.Combine("SB", "Content", "Paks", "~mods", "CustomNanosuitSystem", StripCnsPrefix(rel));
                     break;
                 case ModType.Ue4ss:
-                    targetRel = Path.Combine("SB", "Binaries", "Win64", "ue4ss", "Mods", mod.FolderName, rel);
+                    targetRel = Path.Combine("SB", "Binaries", "Win64", "ue4ss", "Mods", SafeFolderSegment(mod), rel);
                     break;
                 case ModType.Ue4ssRuntime:
                     targetRel = Path.Combine("SB", "Binaries", "Win64", StripRuntimePrefix(rel));
                     break;
                 case ModType.GameRoot:
+                case ModType.Video:
+                case ModType.LogicMod:
                     targetRel = rel;
                     break;
-                case ModType.Video:
-                    targetRel = rel; // already normalized to SB\Content\Movies\...
-                    break;
-                case ModType.LogicMod:
-                    targetRel = rel; // already normalized to SB\Content\Paks\LogicMods\...
-                    break;
-                case ModType.IniTweak:
-                    targetRel = Path.Combine("..", "..", "..", "..", "..", "..", "SB", "Saved", "Config", "WindowsNoEditor",
-                        Path.GetFileName(rel));
-                    // special-cased below: ini tweaks live in %LOCALAPPDATA%
-                    list.Add((src, Path.Combine(AppPaths.GameConfigDir, Path.GetFileName(rel))));
-                    continue;
                 default:
-                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods", mod.FolderName, rel);
+                    targetRel = Path.Combine("SB", "Content", "Paks", "~mods", SafeFolderSegment(mod), rel);
                     break;
             }
-            list.Add((src, Path.Combine(gameDir, targetRel)));
+            var target = PathGuard.CombineUnderRoot(gameDir, targetRel, "mod deploy target");
+            list.Add((src, target));
         }
         return list;
+    }
+
+    private static string SafeFolderSegment(ModRecord mod)
+    {
+        if (PathGuard.IsSafeSegment(mod.FolderName)) return mod.FolderName.Trim();
+        if (PathGuard.IsSafeSegment(mod.Id)) return mod.Id.Trim();
+        throw new InvalidOperationException("非法模组目录名: " + mod.FolderName);
     }
 
     /// <summary>
@@ -121,14 +135,47 @@ public static class Deployer
     }
 
     public static bool IsFileDeployedBy(string targetPath)
-        => State.Deployed.Mods.Values.Any(d => d.Files.Contains(targetPath, StringComparer.OrdinalIgnoreCase));
+    {
+        lock (FileLock)
+        {
+            return State.Deployed.Mods.Values.Any(d => d.Files.Contains(targetPath, StringComparer.OrdinalIgnoreCase));
+        }
+    }
 
     public static string? DeployingModOf(string targetPath)
+    {
+        lock (FileLock)
+        {
+            return DeployingModOfUnsafe(targetPath);
+        }
+    }
+
+    private static string? DeployingModOfUnsafe(string targetPath)
         => State.Deployed.Mods.FirstOrDefault(
             kv => kv.Value.Files.Contains(targetPath, StringComparer.OrdinalIgnoreCase)).Key;
 
-    /// <summary>Serializes all file operations on the game folder (deploy/undeploy/redeploy).</summary>
+    /// <summary>Serializes all file operations and Deployed state reads/writes on the game folder.</summary>
     private static readonly object FileLock = new();
+
+    /// <summary>Shared monitor used by AppState / DeployJournal / ProfileStore for thread-safe Deployed access.</summary>
+    internal static object StateSyncRoot => FileLock;
+
+    /// <summary>Run a multi-step deploy sequence (e.g. sibling hand-over) atomically under FileLock + DeployMutex.</summary>
+    internal static T ExecuteSerialized<T>(Func<T> action)
+    {
+        lock (FileLock)
+        {
+            var mutex = AcquireDeployMutex();
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                ReleaseDeployMutex(mutex);
+            }
+        }
+    }
 
     /// <summary>
     /// Cross-process guard for game-folder mutations. The in-process <see cref="FileLock"/> only
@@ -200,6 +247,23 @@ public static class Deployer
     /// <summary>Raised after deploy/undeploy/redeploy so caches (conflict stats) can be dropped.</summary>
     public static event Action? DeploymentChanged;
 
+    private static void RaiseDeploymentChanged()
+    {
+        var handlers = DeploymentChanged;
+        if (handlers is null) return;
+        foreach (var d in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action)d)();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("DeploymentChanged 订阅者异常: " + ex.Message);
+            }
+        }
+    }
+
     /// <summary>
     /// Files this mod would overwrite that belong to another mod or to the game itself.
     /// Exposed separately so a caller can reject a conflicting enable *before* it changes any
@@ -212,6 +276,15 @@ public static class Deployer
     public static List<ModConflict> CheckConflicts(ModRecord mod, string gameDir,
         IEnumerable<string>? ignoreModIds = null)
     {
+        lock (FileLock)
+        {
+            return CheckConflictsUnsafe(mod, gameDir, ignoreModIds);
+        }
+    }
+
+    private static List<ModConflict> CheckConflictsUnsafe(ModRecord mod, string gameDir,
+        IEnumerable<string>? ignoreModIds = null)
+    {
         var conflicts = new List<ModConflict>();
         if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir)) return conflicts;
 
@@ -222,7 +295,7 @@ public static class Deployer
         foreach (var (_, target) in ComputeTargets(mod, gameDir))
         {
             if (!File.Exists(target)) continue;
-            var owner = DeployingModOf(target);
+            var owner = DeployingModOfUnsafe(target);
             if (owner == mod.Id) continue; // already ours
             if (owner is not null && ignored is not null && ignored.Contains(owner)) continue;
             var other = owner is null
@@ -240,47 +313,59 @@ public static class Deployer
 
     public static DeployResult Deploy(ModRecord mod, string gameDir, bool force, IProgress<string>? progress = null)
     {
+        DeployResult result;
         lock (FileLock)
         {
             var mutex = AcquireDeployMutex();
             try
             {
-                return DeployCore(mod, gameDir, force, progress);
+                result = DeployCore(mod, gameDir, force, progress, writeJournal: true);
             }
             finally
             {
                 ReleaseDeployMutex(mutex);
             }
         }
+        if (result.Success) RaiseDeploymentChanged();
+        return result;
     }
 
-    private static DeployResult DeployCore(ModRecord mod, string gameDir, bool force, IProgress<string>? progress)
+    private static DeployResult DeployCore(ModRecord mod, string gameDir, bool force, IProgress<string>? progress,
+        bool writeJournal)
     {
         if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
         {
             return new DeployResult { Success = false, Error = "游戏目录不存在，请先在「设置」里重新选择游戏目录。" };
         }
 
-        var targets = ComputeTargets(mod, gameDir);
+        List<(string Source, string Target)> targets;
+        try
+        {
+            targets = ComputeTargets(mod, gameDir);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("计算部署目标失败: " + mod.Name, ex);
+            return new DeployResult { Success = false, Error = ex.Message };
+        }
         if (targets.Count == 0)
         {
             return new DeployResult { Success = false, Error = "这个模组没有可部署的文件。" };
         }
 
         var state = State.Deployed;
-        // Only compute the conflict list when the caller did not force the deploy; the check
-        // itself is shared with ModActions so it can reject a conflicting enable before it
-        // disables the currently active version.
-        var conflicts = force ? new List<ModConflict>() : CheckConflicts(mod, gameDir);
+        var conflicts = force ? new List<ModConflict>() : CheckConflictsUnsafe(mod, gameDir);
         if (conflicts.Count > 0)
         {
             return new DeployResult { Success = false, Conflicts = conflicts, Error = "存在文件冲突。" };
         }
 
         var deployed = new List<string>();
-        var backups = state.Mods.TryGetValue(mod.Id, out var existingDeployment)
+        var existingBackups = state.Mods.TryGetValue(mod.Id, out var existingDeployment)
             ? new Dictionary<string, string>(existingDeployment.Backups, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var backups = new Dictionary<string, string>(existingBackups, StringComparer.OrdinalIgnoreCase);
+        var newBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var displaced = existingDeployment is not null
             ? new Dictionary<string, string>(existingDeployment.Displaced, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -290,10 +375,62 @@ public static class Deployer
         var sources = existingDeployment is not null
             ? new Dictionary<string, string>(existingDeployment.Sources, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var newlyDisplaced = new List<(string Target, string OwnerId, string? Source)>();
+        var anyHardLinked = false;
+        var committed = false;
+
         try
         {
-            var useHardLink = State.Config.UseHardLinks && SameVolume(mod.ModDir, gameDir);
-            DeployJournal.Begin(mod, gameDir, targets.Select(t => t.Target), backups);
+            var allowHardLink = State.Config.UseHardLinks && mod.Type != ModType.IniTweak;
+
+            // Phase A: pre-backup all vanilla files that will be overwritten BEFORE touching any
+            // target on disk or writing DeployJournal.Begin, so a mid-deploy crash always has the
+            // complete backup map in deploy-journal.json.
+            var plannedSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var plannedDisplaced = new Dictionary<string, string>(displaced, StringComparer.OrdinalIgnoreCase);
+            var plannedDisplacedSources = new Dictionary<string, string>(displacedSources, StringComparer.OrdinalIgnoreCase);
+            foreach (var (src, target) in targets)
+            {
+                if (!File.Exists(src)) continue;
+                plannedSources[target] = src;
+                if (!File.Exists(target)) continue;
+
+                var previousOwner = DeployingModOfUnsafe(target);
+                if (previousOwner is null)
+                {
+                    if (state.VanillaBackups.TryGetValue(target, out var sharedBackup) && File.Exists(sharedBackup))
+                    {
+                        backups.TryAdd(target, sharedBackup);
+                    }
+                    else if (!backups.ContainsKey(target))
+                    {
+                        var backupPath = BackupFile(target, gameDir, mod.Id);
+                        if (backupPath is null)
+                        {
+                            throw new IOException($"备份游戏原文件失败，已中止覆盖: {target}");
+                        }
+                        backups[target] = backupPath;
+                        newBackups[target] = backupPath;
+                    }
+                }
+                else if (force && previousOwner != mod.Id &&
+                         state.Mods.TryGetValue(previousOwner, out var prevDep))
+                {
+                    plannedDisplaced[target] = previousOwner;
+                    var prevSource = ResolveOwnerSource(previousOwner, prevDep, target, gameDir);
+                    if (!string.IsNullOrEmpty(prevSource))
+                    {
+                        plannedDisplacedSources[target] = prevSource;
+                    }
+                }
+            }
+
+            if (writeJournal)
+            {
+                DeployJournal.Begin(mod, gameDir, targets.Select(t => t.Target), backups,
+                    plannedDisplaced, plannedDisplacedSources, plannedSources);
+            }
+
             foreach (var (src, target) in targets)
             {
                 if (!File.Exists(src))
@@ -304,49 +441,29 @@ public static class Deployer
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 if (File.Exists(target))
                 {
-                    var previousOwner = DeployingModOf(target);
+                    var previousOwner = DeployingModOfUnsafe(target);
                     if (force && previousOwner is not null && previousOwner != mod.Id
                         && state.Mods.TryGetValue(previousOwner, out var previousDeployment))
                     {
+                        var previousSource = ResolveOwnerSource(previousOwner, previousDeployment, target, gameDir);
                         previousDeployment.Files.RemoveAll(f =>
                             string.Equals(f, target, StringComparison.OrdinalIgnoreCase));
                         displaced[target] = previousOwner;
-                        string? previousSource = null;
-                        if (previousDeployment.Sources.TryGetValue(target, out var recordedSource))
-                        {
-                            previousSource = recordedSource;
-                        }
-                        if (string.IsNullOrEmpty(previousSource))
-                        {
-                            var previousRecord = State.Library.FirstOrDefault(m => m.Id == previousOwner);
-                            if (previousRecord is not null)
-                            {
-                                previousSource = ComputeTargets(previousRecord, gameDir)
-                                    .FirstOrDefault(t => string.Equals(t.Target, target, StringComparison.OrdinalIgnoreCase))
-                                    .Source;
-                            }
-                        }
                         if (!string.IsNullOrEmpty(previousSource))
                         {
                             displacedSources[target] = previousSource;
                         }
+                        newlyDisplaced.Add((target, previousOwner, previousSource));
                     }
 
-                    // Untracked file = game / Vortex / manual file: keep a copy so undeploy can restore it.
-                    if (previousOwner is null && !backups.ContainsKey(target))
-                    {
-                        var backupPath = BackupFile(target, gameDir, mod.Id);
-                        if (backupPath is not null)
-                        {
-                            backups[target] = backupPath;
-                        }
-                    }
-
-                    File.Delete(target);
+                    FileSafe.DeleteFileForce(target);
                 }
-                if (useHardLink)
+
+                var linkedThisFile = false;
+                if (allowHardLink && SameVolume(src, target))
                 {
-                    if (!CreateHardLinkW(target, src, IntPtr.Zero))
+                    linkedThisFile = CreateHardLinkW(target, src, IntPtr.Zero);
+                    if (!linkedThisFile)
                     {
                         File.Copy(src, target, overwrite: true);
                     }
@@ -355,90 +472,142 @@ public static class Deployer
                 {
                     File.Copy(src, target, overwrite: true);
                 }
+
+                if (linkedThisFile) anyHardLinked = true;
                 deployed.Add(target);
                 sources[target] = src;
-                progress?.Report($"部署 {targets.Count}/{targets.Count}... {Path.GetFileName(target)}");
+                progress?.Report($"部署 {deployed.Count}/{targets.Count}... {Path.GetFileName(target)}");
+            }
+
+            if (deployed.Count == 0)
+            {
+                throw new InvalidOperationException("模组库中所有源文件均缺失，无法部署。");
+            }
+
+            foreach (var (target, backupPath) in newBackups)
+            {
+                state.VanillaBackups[target] = backupPath;
             }
 
             state.Mods[mod.Id] = new DeployedMod
             {
                 Files = deployed,
                 DeployedAt = DateTimeOffset.Now,
-                HardLinked = useHardLink,
+                HardLinked = anyHardLinked,
                 Backups = backups,
                 Displaced = displaced,
                 DisplacedSources = displacedSources,
                 Sources = sources,
             };
             State.SaveDeployed();
-            DeployJournal.Complete();
-            Ue4ssConfig.Apply(mod, gameDir, enabled: true);
-            DeploymentChanged?.Invoke();
-            Log.Info($"已启用模组 {mod.Name}，部署 {deployed.Count} 个文件 (hardlink={useHardLink})");
-            return new DeployResult { Success = true, DeployedFiles = deployed };
+            committed = true;
+            if (writeJournal) DeployJournal.Complete();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!committed)
         {
             Log.Error("启用模组失败: " + mod.Name, ex);
-            // roll back partial deployment
             foreach (var f in deployed)
             {
-                TryDelete(f);
+                TryDelete(f, gameDir);
             }
-            // put back game files that were already replaced during this attempt
-            foreach (var (target, backup) in backups)
+            // Restore only vanilla backups created during this failed attempt (keep existing ones intact).
+            foreach (var (target, backup) in newBackups)
             {
                 try
                 {
                     if (!File.Exists(backup)) continue;
                     Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    FileSafe.ClearReadOnly(target);
                     File.Copy(backup, target, overwrite: true);
-                    File.Delete(backup);
+                    FileSafe.DeleteFileForce(backup);
+                    state.VanillaBackups.Remove(target);
                 }
                 catch (Exception restoreError)
                 {
                     Log.Warn($"回滚备份失败 {target}: {restoreError.Message}");
                 }
             }
+            // Restore displaced mod files and their Files entries so previous owners stay intact.
+            foreach (var (target, ownerId, prevSource) in newlyDisplaced)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(prevSource) && File.Exists(prevSource))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        FileSafe.ClearReadOnly(target);
+                        File.Copy(prevSource, target, overwrite: true);
+                    }
+                    if (state.Mods.TryGetValue(ownerId, out var ownerDep) &&
+                        !ownerDep.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
+                    {
+                        ownerDep.Files.Add(target);
+                    }
+                }
+                catch (Exception restoreError)
+                {
+                    Log.Warn($"回滚被覆盖模组文件失败 {target}: {restoreError.Message}");
+                }
+            }
             CleanupBackupDir(mod.Id);
-            DeployJournal.Complete();
+            if (writeJournal) DeployJournal.Complete();
             return new DeployResult { Success = false, Error = ex.Message };
         }
+
+        Ue4ssConfig.Apply(mod, gameDir, enabled: true);
+        Log.Info($"已启用模组 {mod.Name}，部署 {deployed.Count} 个文件 (hardlink={anyHardLinked})");
+        return new DeployResult { Success = true, DeployedFiles = deployed };
+    }
+
+    private static string? ResolveOwnerSource(string ownerId, DeployedMod ownerDeployment, string target, string gameDir)
+    {
+        if (ownerDeployment.Sources.TryGetValue(target, out var recordedSource) && !string.IsNullOrEmpty(recordedSource))
+        {
+            return recordedSource;
+        }
+        var ownerRecord = State.Library.FirstOrDefault(m => m.Id == ownerId);
+        if (ownerRecord is not null)
+        {
+            return ComputeTargets(ownerRecord, gameDir)
+                .FirstOrDefault(t => string.Equals(t.Target, target, StringComparison.OrdinalIgnoreCase))
+                .Source;
+        }
+        return null;
     }
 
     public static void Undeploy(string modId)
     {
+        bool changed;
         lock (FileLock)
         {
             var mutex = AcquireDeployMutex();
             try
             {
-                UndeployCore(modId);
+                changed = UndeployCore(modId, writeJournal: true);
             }
             finally
             {
                 ReleaseDeployMutex(mutex);
             }
         }
+        if (changed) RaiseDeploymentChanged();
     }
 
-    private static void UndeployCore(string modId)
+    private static bool UndeployCore(string modId, bool writeJournal)
     {
         var state = State.Deployed;
-        if (!state.Mods.TryGetValue(modId, out var deployed)) return;
+        if (!state.Mods.TryGetValue(modId, out var deployed)) return false;
 
-        // Record what is about to be removed. A crash between "files deleted" and "deployed.json
-        // saved" would otherwise leave the game without the mod files *and* without the original
-        // files still sitting in the backup store, with nothing to finish the job on next start.
         var record = State.Library.FirstOrDefault(m => m.Id == modId);
-        if (State.GameDir is { } journalGameDir)
+        var gameDir = State.GameDir;
+        if (writeJournal)
         {
-            DeployJournal.BeginUndeploy(record, modId, journalGameDir, deployed);
+            DeployJournal.BeginUndeploy(record, modId, gameDir ?? "", deployed, state.VanillaBackups);
         }
 
         state.Mods.Remove(modId);
 
-        if (State.GameDir is { } gameDir)
+        if (gameDir is not null)
         {
             if (record is not null)
             {
@@ -446,21 +615,22 @@ public static class Deployer
             }
             else
             {
-                // Library entry already gone: infer the UE4SS folder names from deployed paths.
                 Ue4ssConfig.ApplyFromPaths(deployed.Files, gameDir, enabled: false);
             }
         }
 
         foreach (var file in deployed.Files)
         {
-            TryDelete(file);
+            TryDelete(file, gameDir);
         }
-        RestoreBackups(modId, deployed, State.GameDir);
+        // Restore displaced mods BEFORE checking vanilla backups so a still-enabled lower-priority
+        // mod reclaims the path and keeps the vanilla backup alive until it too is disabled.
         RestoreDisplaced(deployed);
+        RestoreBackups(modId, deployed, gameDir);
         State.SaveDeployed();
-        DeployJournal.Complete();
-        DeploymentChanged?.Invoke();
+        if (writeJournal) DeployJournal.Complete();
         Log.Info($"已停用模组 {modId}，移除 {deployed.Files.Count} 个文件");
+        return true;
     }
 
     /// <summary>Copy an overwritten game file into the backup store before replacing it.</summary>
@@ -476,6 +646,7 @@ public static class Deployer
 
             var backup = Path.Combine(AppPaths.BackupsRoot, modId, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+            FileSafe.ClearReadOnly(backup);
             File.Copy(target, backup, overwrite: true);
             Log.Info($"已备份游戏原文件: {target}");
             return backup;
@@ -487,26 +658,53 @@ public static class Deployer
         }
     }
 
-    /// <summary>Put back files the mod replaced, unless another mod now owns that path.</summary>
+    /// <summary>
+    /// Put back vanilla game files that were replaced, consulting both per-mod backups and the
+    /// shared VanillaBackups map. Only restores when NO enabled mod still claims the target path;
+    /// otherwise keeps the backup in VanillaBackups for the remaining owner.
+    /// </summary>
     private static void RestoreBackups(string modId, DeployedMod deployed, string? gameDir)
     {
-        if (deployed.Backups.Count == 0) return;
-        foreach (var (target, backup) in deployed.Backups)
+        var state = State.Deployed;
+        var candidates = new Dictionary<string, string>(deployed.Backups, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in deployed.Files)
+        {
+            if (state.VanillaBackups.TryGetValue(file, out var shared))
+            {
+                candidates.TryAdd(file, shared);
+            }
+        }
+        if (candidates.Count == 0) return;
+
+        foreach (var (target, backup) in candidates)
         {
             try
             {
-                if (!File.Exists(backup)) continue;
-                var owner = DeployingModOf(target);
+                if (!File.Exists(backup))
+                {
+                    state.VanillaBackups.Remove(target);
+                    continue;
+                }
+                var owner = DeployingModOfUnsafe(target);
                 if (owner is not null && owner != modId)
                 {
-                    Log.Warn($"跳过恢复 {target}: 已被其它模组接管");
+                    // Another enabled mod still covers this vanilla path: preserve the backup under
+                    // shared VanillaBackups (and also attach it to the current owner for compatibility).
+                    state.VanillaBackups[target] = backup;
+                    if (state.Mods.TryGetValue(owner, out var ownerDep))
+                    {
+                        ownerDep.Backups.TryAdd(target, backup);
+                    }
+                    Log.Info($"保留原文件备份 {target}: 当前由其它已启用模组接管");
                     continue;
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                if (File.Exists(target)) File.Delete(target);
+                FileSafe.ClearReadOnly(target);
+                if (File.Exists(target)) FileSafe.DeleteFileForce(target);
                 File.Copy(backup, target, overwrite: true);
-                File.Delete(backup);
+                FileSafe.DeleteFileForce(backup);
+                state.VanillaBackups.Remove(target);
                 Log.Info($"已恢复游戏原文件: {target}");
             }
             catch (Exception ex)
@@ -523,20 +721,22 @@ public static class Deployer
     {
         if (deployed.Displaced.Count == 0) return;
         var state = State;
-        if (state.GameDir is not { } gameDir) return;
+        var gameDir = state.GameDir;
 
         foreach (var (target, ownerId) in deployed.Displaced)
         {
             try
             {
-                if (!state.IsEnabled(ownerId)) continue;
-                if (DeployingModOf(target) is not null) continue;
+                if (!state.Deployed.Mods.ContainsKey(ownerId)) continue;
+                if (DeployingModOfUnsafe(target) is not null) continue;
 
                 var owner = state.Library.FirstOrDefault(m => m.Id == ownerId);
-                var source = owner is not null
-                    ? ComputeTargets(owner, gameDir)
-                        .FirstOrDefault(t => string.Equals(t.Target, target, StringComparison.OrdinalIgnoreCase)).Source
-                    : null;
+                string? source = null;
+                if (owner is not null && gameDir is not null)
+                {
+                    source = ComputeTargets(owner, gameDir)
+                        .FirstOrDefault(t => string.Equals(t.Target, target, StringComparison.OrdinalIgnoreCase)).Source;
+                }
                 if (string.IsNullOrEmpty(source) &&
                     deployed.DisplacedSources.TryGetValue(target, out var storedSource))
                 {
@@ -551,6 +751,7 @@ public static class Deployer
                 if (string.IsNullOrEmpty(source) || !File.Exists(source)) continue;
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                FileSafe.ClearReadOnly(target);
                 File.Copy(source, target, overwrite: true);
                 if (state.Deployed.Mods.TryGetValue(ownerId, out var ownerDeployment) &&
                     !ownerDeployment.Files.Contains(target, StringComparer.OrdinalIgnoreCase))
@@ -585,24 +786,64 @@ public static class Deployer
         }
     }
 
-    private static void TryDelete(string file)
+    private static void TryDelete(string file, string? gameDir = null)
     {
         try
         {
             if (!File.Exists(file)) return;
-            var attrs = File.GetAttributes(file);
-            if (attrs.HasFlag(FileAttributes.ReadOnly)) File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
-            File.Delete(file);
+            FileSafe.DeleteFileForce(file);
+
+            var protectedRoots = BuildProtectedRoots(gameDir ?? State.GameDir);
             var dir = Path.GetDirectoryName(file);
-            if (dir is not null && Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+            while (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
             {
+                var fullDir = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (protectedRoots.Contains(fullDir)) break;
+                if (Directory.EnumerateFileSystemEntries(dir).Any()) break;
                 Directory.Delete(dir);
+                dir = Path.GetDirectoryName(dir);
             }
         }
         catch (Exception ex)
         {
             Log.Warn($"删除文件失败 {file}: {ex.Message}");
         }
+    }
+
+    private static HashSet<string> BuildProtectedRoots(string? gameDir)
+    {
+        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try
+            {
+                var full = Path.GetFullPath(p).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                roots.Add(full);
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
+        Add(AppPaths.GameConfigDir);
+        Add(Path.GetDirectoryName(AppPaths.GameConfigDir));
+        if (!string.IsNullOrWhiteSpace(gameDir))
+        {
+            Add(gameDir);
+            Add(Path.Combine(gameDir, "SB"));
+            Add(Path.Combine(gameDir, "SB", "Content"));
+            Add(Path.Combine(gameDir, "SB", "Content", "Paks"));
+            Add(PaksModsDir(gameDir));
+            Add(Path.Combine(gameDir, "SB", "Content", "Paks", "LogicMods"));
+            Add(Path.Combine(gameDir, "SB", "Content", "Movies"));
+            Add(Path.Combine(gameDir, "SB", "Binaries"));
+            Add(BinariesDir(gameDir));
+            Add(Path.Combine(BinariesDir(gameDir), "ue4ss"));
+            Add(Ue4ssModsDir(gameDir));
+        }
+        return roots;
     }
 
     private static bool SameVolume(string a, string b)
@@ -625,9 +866,13 @@ public static class Deployer
         var modsDir = PaksModsDir(gameDir);
         if (!Directory.Exists(modsDir)) return result;
 
-        var managed = State.Deployed.Mods.Values
-            .SelectMany(d => d.Files)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> managed;
+        lock (FileLock)
+        {
+            managed = State.Deployed.Mods.Values
+                .SelectMany(d => d.Files)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
 
         var groups = new Dictionary<string, (List<string> files, long size, string type)>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in Directory.EnumerateFiles(modsDir, "*", SearchOption.AllDirectories))
@@ -682,7 +927,13 @@ public static class Deployer
     public static ConflictReport BuildConflictReport(string gameDir)
     {
         var state = State;
-        var enabled = state.Library.Where(m => state.IsEnabled(m.Id)).ToList();
+        List<ModRecord> enabled;
+        int deployedCount;
+        lock (FileLock)
+        {
+            enabled = state.Library.Where(m => state.Deployed.Mods.ContainsKey(m.Id)).ToList();
+            deployedCount = state.Deployed.Mods.Count;
+        }
         var byFile = new Dictionary<string, List<ModRecord>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var mod in enabled)
@@ -737,7 +988,7 @@ public static class Deployer
 
         return new ConflictReport
         {
-            DeployedCount = state.Deployed.Mods.Count,
+            DeployedCount = deployedCount,
             Chains = chains.OrderByDescending(c => c.Mods.Count).ThenBy(c => c.TargetPath).ToList(),
             HighConflictMods = stats,
         };
@@ -746,42 +997,54 @@ public static class Deployer
     /// <summary>Undeploy and re-deploy every enabled mod in load-order priority.</summary>
     public static (int Deployed, int Failed) RedeployAll(string gameDir)
     {
+        (int Deployed, int Failed) summary;
         lock (FileLock)
         {
             var mutex = AcquireDeployMutex();
             try
             {
-                return RedeployAllCore(gameDir);
+                summary = RedeployAllCore(gameDir);
             }
             finally
             {
                 ReleaseDeployMutex(mutex);
             }
         }
+        RaiseDeploymentChanged();
+        return summary;
     }
 
     private static (int Deployed, int Failed) RedeployAllCore(string gameDir)
     {
         var state = State;
-        var enabled = state.Library.Where(m => state.IsEnabled(m.Id))
+        var enabled = state.Library.Where(m => state.Deployed.Mods.ContainsKey(m.Id))
             .OrderBy(m => m.Priority).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        foreach (var mod in enabled)
-        {
-            Undeploy(mod.Id);
-        }
+        if (enabled.Count == 0) return (0, 0);
 
-        var ok = 0;
-        var failed = 0;
-        foreach (var mod in enabled)
+        DeployJournal.BeginRedeploy(gameDir, enabled.Select(m => m.Id));
+        try
         {
-            var result = Deploy(mod, gameDir, force: true);
-            if (result.Success) ok++;
-            else failed++;
+            foreach (var mod in enabled)
+            {
+                UndeployCore(mod.Id, writeJournal: false);
+            }
+
+            var ok = 0;
+            var failed = 0;
+            foreach (var mod in enabled)
+            {
+                var result = DeployCore(mod, gameDir, force: true, progress: null, writeJournal: false);
+                if (result.Success) ok++;
+                else failed++;
+            }
+            Log.Info($"按加载顺序重建部署: 成功 {ok}，失败 {failed}");
+            return (ok, failed);
         }
-        DeploymentChanged?.Invoke();
-        Log.Info($"按加载顺序重建部署: 成功 {ok}，失败 {failed}");
-        return (ok, failed);
+        finally
+        {
+            DeployJournal.Complete();
+        }
     }
 
     public static bool IsUe4ssInstalled(string gameDir)

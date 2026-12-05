@@ -105,7 +105,8 @@ public static class FileDialogService
         var dialog = (IFileOpenDialog)new FileOpenDialogClass();
         try
         {
-            dialog.SetOptions(Options.ForceFileSystem | Options.FileMustExist | Options.AllowMultiSelect);
+            var currentOptions = dialog.GetOptions();
+            dialog.SetOptions(currentOptions | Options.ForceFileSystem | Options.FileMustExist | Options.AllowMultiSelect);
             dialog.SetTitle(title);
             if (filters.Length > 0)
             {
@@ -159,7 +160,8 @@ public static class FileDialogService
         var dialog = (IFileOpenDialog)new FileOpenDialogClass();
         try
         {
-            dialog.SetOptions(Options.ForceFileSystem | Options.PathMustExist | Options.PickFolders);
+            var currentOptions = dialog.GetOptions();
+            dialog.SetOptions(currentOptions | Options.ForceFileSystem | Options.PathMustExist | Options.PickFolders);
             dialog.SetTitle(title);
             var hr = dialog.Show(owner);
             if (hr == ErrorCancelled) return null;

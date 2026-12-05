@@ -1,41 +1,71 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace SBModManager.Services;
 
 /// <summary>
 /// Resumable download: keeps a .part file next to the target and continues with a Range request.
-/// A sidecar .meta records the source URL, so a changed URL (new release) never resumes a stale
-/// partial file; 416 responses discard the partial and restart from scratch.
+/// A sidecar .meta records a SHA-256 hash of the URL (never raw signed CDN credentials) plus
+/// ETag/Last-Modified for If-Range validation. Includes per-path concurrency locking, stall
+/// timeout on stalled TCP reads, strict 206 Content-Range verification, and safe 416 restart.
 /// </summary>
 public static class ResumableDownloader
 {
-    private static readonly HttpClient Http = CreateClient();
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> PathLocks =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    private static HttpClient CreateClient()
+    /// <summary>Abort and retry if a single stream ReadAsync stalls for this long (half-open TCP).</summary>
+    private static readonly TimeSpan ReadStallTimeout = TimeSpan.FromSeconds(45);
+
+    private sealed class DownloadMeta
     {
-        var handler = new HttpClientHandler
-        {
-            AutomaticDecompression = DecompressionMethods.All,
-            AllowAutoRedirect = true,
-        };
-        var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(30) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SBModManager/1.11");
-        return client;
+        public string UrlHash { get; set; } = "";
+        public string? ETag { get; set; }
+        public DateTimeOffset? LastModified { get; set; }
+    }
+
+    public static void CleanupArtifacts(string targetPath)
+    {
+        TryDelete(targetPath);
+        TryDelete(targetPath + ".part");
+        TryDelete(targetPath + ".meta");
     }
 
     public static async Task DownloadAsync(string url, string targetPath, IProgress<double>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool keepMetaForCache = false)
+    {
+        var fullTarget = Path.GetFullPath(targetPath);
+        var gate = PathLocks.GetOrAdd(fullTarget, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await DownloadCoreAsync(url, fullTarget, progress, ct, keepMetaForCache).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static async Task DownloadCoreAsync(string url, string targetPath, IProgress<double>? progress,
+        CancellationToken ct, bool keepMetaForCache)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
         var partPath = targetPath + ".part";
         var metaPath = targetPath + ".meta";
+        var urlHash = HashUrl(url);
 
-        // A completed target is reusable only if it came from the same URL.
-        if (File.Exists(targetPath) && File.Exists(metaPath) &&
-            File.ReadAllText(metaPath, Encoding.UTF8) == url)
+        var existingMeta = ReadMeta(metaPath);
+
+        // A completed target is reusable only when cache reuse was opted in, the file is non-empty,
+        // and the URL hash matches.
+        if (keepMetaForCache && File.Exists(targetPath) && new FileInfo(targetPath).Length > 0 &&
+            existingMeta is not null && string.Equals(existingMeta.UrlHash, urlHash, StringComparison.Ordinal))
         {
             progress?.Report(100);
             return;
@@ -49,12 +79,11 @@ public static class ResumableDownloader
         long existing = 0;
         if (File.Exists(partPath))
         {
-            var recordedUrl = File.Exists(metaPath) ? File.ReadAllText(metaPath, Encoding.UTF8) : "";
-            if (!string.Equals(recordedUrl, url, StringComparison.Ordinal))
+            if (existingMeta is null || !string.Equals(existingMeta.UrlHash, urlHash, StringComparison.Ordinal))
             {
-                // Different download target: stale partial bytes are useless.
                 TryDelete(partPath);
                 TryDelete(metaPath);
+                existingMeta = null;
             }
             else
             {
@@ -62,11 +91,11 @@ public static class ResumableDownloader
             }
         }
 
-        if (!File.Exists(metaPath))
-        {
-            FileSafe.WriteAllText(metaPath, url);
-        }
+        var meta = existingMeta ?? new DownloadMeta { UrlHash = urlHash };
+        WriteMeta(metaPath, meta);
 
+        var restartedFrom416 = false;
+        Exception? lastError = null;
         for (var attempt = 1; attempt <= 3; attempt++)
         {
             ct.ThrowIfCancellationRequested();
@@ -76,33 +105,71 @@ public static class ResumableDownloader
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 if (existing > 0)
                 {
-                    request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(existing, null);
+                    request.Headers.Range = new RangeHeaderValue(existing, null);
+                    if (!string.IsNullOrWhiteSpace(meta.ETag) &&
+                        EntityTagHeaderValue.TryParse(meta.ETag, out var etag))
+                    {
+                        request.Headers.IfRange = new RangeConditionHeaderValue(etag);
+                    }
+                    else if (meta.LastModified is { } lm)
+                    {
+                        request.Headers.IfRange = new RangeConditionHeaderValue(lm);
+                    }
                 }
 
-                using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+                using var response = await HttpClients.Download.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
                     .ConfigureAwait(false);
 
                 if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && existing > 0)
                 {
-                    // Our partial is longer than the file (or the file changed): start over.
                     Log.Warn("断点续传范围无效（416），重新完整下载: " + Path.GetFileName(targetPath));
                     TryDelete(partPath);
                     existing = 0;
-                    continue;
+                    if (!restartedFrom416)
+                    {
+                        restartedFrom416 = true;
+                        attempt--; // allow a fresh full attempt even if 416 happened on attempt 3
+                        continue;
+                    }
+                    throw new IOException("服务器持续返回 416 Range Not Satisfiable");
                 }
 
                 if (existing > 0 && response.StatusCode == HttpStatusCode.PartialContent)
                 {
+                    var rangeFrom = response.Content.Headers.ContentRange?.From;
+                    if (rangeFrom is not null && rangeFrom.Value != existing)
+                    {
+                        Log.Warn($"服务器返回 206 起始偏移不匹配（期望 {existing}，实际 {rangeFrom.Value}），重新下载");
+                        TryDelete(partPath);
+                        existing = 0;
+                        if (!restartedFrom416)
+                        {
+                            restartedFrom416 = true;
+                            attempt--;
+                            continue;
+                        }
+                        throw new IOException($"206 Content-Range 偏移不匹配（{rangeFrom.Value} != {existing}）");
+                    }
                     resumed = true;
                 }
                 else if (existing > 0 && response.StatusCode == HttpStatusCode.OK)
                 {
-                    Log.Warn("服务器不支持断点续传，重新下载: " + Path.GetFileName(targetPath));
+                    Log.Warn("服务器不支持断点续传或文件已更新，重新下载: " + Path.GetFileName(targetPath));
                     existing = 0;
                     TryDelete(partPath);
                 }
 
                 response.EnsureSuccessStatusCode();
+
+                // Persist ETag / Last-Modified for safe If-Range resume on retry.
+                var newEtag = response.Headers.ETag?.ToString();
+                var newLastMod = response.Content.Headers.LastModified;
+                if (newEtag != meta.ETag || newLastMod != meta.LastModified)
+                {
+                    meta.ETag = newEtag;
+                    meta.LastModified = newLastMod;
+                    WriteMeta(metaPath, meta);
+                }
 
                 long total = -1;
                 if (response.Content.Headers.ContentRange?.Length is { } rangeTotal)
@@ -120,9 +187,21 @@ public static class ResumableDownloader
                                  FileAccess.Write, FileShare.None))
                 {
                     var buffer = new byte[81920];
-                    int read;
-                    while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                    while (true)
                     {
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(ReadStallTimeout);
+                        int read;
+                        try
+                        {
+                            read = await input.ReadAsync(buffer, readCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            throw new IOException($"下载流超过 {(int)ReadStallTimeout.TotalSeconds} 秒无响应（连接停滞）");
+                        }
+
+                        if (read <= 0) break;
                         await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                         done += read;
                         if (total > 0)
@@ -134,15 +213,11 @@ public static class ResumableDownloader
                     await output.FlushAsync(ct).ConfigureAwait(false);
                 }
 
-                // The part file must be closed before it can be moved onto the target.
-                // 空响应（0 字节）永远算失败，否则被截断的传输会被当成下载成功。
                 if (done == 0)
                 {
                     throw new IOException("下载到的内容为空（0 字节）");
                 }
 
-                // 服务器给了长度（Content-Length / Content-Range，含 0）就必须严格匹配；
-                // 没给长度（chunked）时只能做非空校验，由调用方再验证文件格式。
                 if (total >= 0 && done != total)
                 {
                     throw new IOException($"下载不完整：{done}/{total} 字节");
@@ -155,7 +230,14 @@ public static class ResumableDownloader
                 }
 
                 MoveWithRetry(partPath, targetPath);
-                FileSafe.WriteAllText(metaPath, url);
+                if (keepMetaForCache)
+                {
+                    WriteMeta(metaPath, meta);
+                }
+                else
+                {
+                    TryDelete(metaPath);
+                }
                 progress?.Report(100);
                 return;
             }
@@ -165,10 +247,10 @@ public static class ResumableDownloader
             }
             catch (Exception ex)
             {
+                lastError = ex;
                 if (File.Exists(partPath)) existing = new FileInfo(partPath).Length;
                 if (attempt >= 3)
                 {
-                    // Never leave a corrupt partial behind for the next run to trip on.
                     if (existing > 0 && ex is HttpRequestException or IOException)
                     {
                         TryDelete(partPath);
@@ -188,6 +270,42 @@ public static class ResumableDownloader
                 }
             }
         }
+
+        throw new InvalidOperationException("下载未完成：" + (lastError?.Message ?? "未知错误"), lastError);
+    }
+
+    private static string HashUrl(string url)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url))).ToLowerInvariant();
+
+    private static DownloadMeta? ReadMeta(string metaPath)
+    {
+        try
+        {
+            if (!File.Exists(metaPath)) return null;
+            var text = File.ReadAllText(metaPath, Encoding.UTF8).Trim();
+            if (text.StartsWith('{'))
+            {
+                return JsonSerializer.Deserialize<DownloadMeta>(text);
+            }
+            // Legacy plain-URL .meta file: hash on the fly for compatibility.
+            return new DownloadMeta { UrlHash = HashUrl(text) };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void WriteMeta(string metaPath, DownloadMeta meta)
+    {
+        try
+        {
+            FileSafe.WriteAllText(metaPath, JsonSerializer.Serialize(meta));
+        }
+        catch
+        {
+            // non-fatal
+        }
     }
 
     /// <summary>Antivirus/indexers can briefly hold the freshly written file; retry the move.</summary>
@@ -197,6 +315,7 @@ public static class ResumableDownloader
         {
             try
             {
+                FileSafe.ClearReadOnly(target);
                 File.Move(source, target, overwrite: true);
                 return;
             }
@@ -211,7 +330,7 @@ public static class ResumableDownloader
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            FileSafe.DeleteFileForce(path);
         }
         catch
         {

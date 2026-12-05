@@ -56,45 +56,70 @@ public static class ModActions
             return new EnableResult { Success = false, Dependencies = dependencies, Error = "缺少必要依赖。" };
         }
 
-        // Versions of the same mod are meant to replace each other, so their files never count as
-        // conflicts; conflicts against *other* mods or the game itself block the enable before any
-        // sibling is touched. That way a rejected enable never leaves the library with no version.
-        var siblings = string.IsNullOrWhiteSpace(record.GroupKey)
-            ? new List<ModRecord>()
-            : State.Library.Where(m =>
-                m.Id != record.Id && State.IsEnabled(m.Id) &&
-                string.Equals(m.GroupKey, record.GroupKey, StringComparison.OrdinalIgnoreCase)).ToList();
-
-        if (!force)
+        return Deployer.ExecuteSerialized(() =>
         {
-            var conflicts = Deployer.CheckConflicts(record, gameDir, siblings.Select(m => m.Id));
-            if (conflicts.Count > 0)
+            // Versions of the same mod are meant to replace each other, so their files never count as
+            // conflicts; conflicts against *other* mods or the game itself block the enable before any
+            // sibling is touched. That way a rejected enable never leaves the library with no version.
+            var siblings = string.IsNullOrWhiteSpace(record.GroupKey)
+                ? new List<ModRecord>()
+                : State.Library.Where(m =>
+                    m.Id != record.Id && State.IsEnabled(m.Id) &&
+                    string.Equals(m.GroupKey, record.GroupKey, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            var siblingHasVanillaBackup = false;
+            if (!force)
             {
-                return new EnableResult { Success = false, Conflicts = conflicts, Error = "存在文件冲突。" };
+                var conflicts = Deployer.CheckConflicts(record, gameDir, siblings.Select(m => m.Id));
+                if (conflicts.Count > 0)
+                {
+                    return new EnableResult { Success = false, Conflicts = conflicts, Error = "存在文件冲突。" };
+                }
+
+                // If a sibling previously backed up a vanilla file that the new version also targets,
+                // disabling the sibling will put the vanilla file back — allow the hand-over to overwrite
+                // that same path seamlessly without tripping an "external file" conflict.
+                var newTargets = Deployer.ComputeTargets(record, gameDir)
+                    .Select(t => t.Target)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var sibling in siblings)
+                {
+                    if (State.Deployed.Mods.TryGetValue(sibling.Id, out var dep) &&
+                        dep.Backups.Keys.Any(newTargets.Contains))
+                    {
+                        siblingHasVanillaBackup = true;
+                        break;
+                    }
+                    if (State.Deployed.VanillaBackups.Keys.Any(newTargets.Contains))
+                    {
+                        siblingHasVanillaBackup = true;
+                        break;
+                    }
+                }
             }
-        }
 
-        var disabledSiblings = new List<ModRecord>();
-        foreach (var sibling in siblings)
-        {
-            Deployer.Undeploy(sibling.Id);
-            disabledSiblings.Add(sibling);
-        }
-
-        var result = Deployer.Deploy(record, gameDir, force: force);
-        if (!result.Success)
-        {
-            RestoreSiblings(disabledSiblings, gameDir);
-            return new EnableResult
+            var disabledSiblings = new List<ModRecord>();
+            foreach (var sibling in siblings)
             {
-                Success = false,
-                Conflicts = result.Conflicts,
-                Error = result.Error,
-                Dependencies = dependencies,
-            };
-        }
+                Deployer.Undeploy(sibling.Id);
+                disabledSiblings.Add(sibling);
+            }
 
-        return new EnableResult { Success = true, Dependencies = dependencies };
+            var result = Deployer.Deploy(record, gameDir, force: force || siblingHasVanillaBackup);
+            if (!result.Success)
+            {
+                RestoreSiblings(disabledSiblings, gameDir);
+                return new EnableResult
+                {
+                    Success = false,
+                    Conflicts = result.Conflicts,
+                    Error = result.Error,
+                    Dependencies = dependencies,
+                };
+            }
+
+            return new EnableResult { Success = true, Dependencies = dependencies };
+        });
     }
 
     /// <summary>Put back the sibling versions that were disabled for a hand-over that then failed.</summary>

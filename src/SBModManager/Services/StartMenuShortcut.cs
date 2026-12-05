@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace SBModManager.Services;
 
@@ -10,10 +11,20 @@ public static class StartMenuShortcut
     public static string ProgramsDirectory
         => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs");
 
-    public static string PathFor(string name = ShortcutName)
-        => Path.Combine(ProgramsDirectory, name + ".lnk");
+    private static string PowerShellExe
+        => Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
 
-    public static bool Exists(string name = ShortcutName) => File.Exists(PathFor(name));
+    public static string PathFor(string name = ShortcutName)
+    {
+        if (!PathGuard.IsSafeSegment(name))
+        {
+            throw new ArgumentException("快捷方式名称包含非法字符。", nameof(name));
+        }
+        return Path.Combine(ProgramsDirectory, name.Trim() + ".lnk");
+    }
+
+    public static bool Exists(string name = ShortcutName)
+        => PathGuard.IsSafeSegment(name) && File.Exists(PathFor(name));
 
     /// <summary>True when the current process runs with administrator rights.</summary>
     public static bool IsElevated()
@@ -32,24 +43,29 @@ public static class StartMenuShortcut
 
     public static bool Create(string name = ShortcutName)
     {
-        // Writing into a shared location can be blocked for standard users, so ask for
-        // administrator rights first and let the elevated helper create the link.
+        if (!PathGuard.IsSafeSegment(name))
+        {
+            Log.Warn("拒绝创建非法名称的开始菜单快捷方式: " + name);
+            return false;
+        }
+
+        // The per-user Start Menu folder (%APPDATA%\...\Programs) is usually writable without UAC.
+        // Try COM directly first and only request elevation if that fails while non-elevated.
+        try
+        {
+            if (CreateWithCom(name)) return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("WScript.Shell 创建快捷方式失败: " + ex.Message);
+        }
+
         if (!IsElevated())
         {
             Log.Info("当前不是管理员，正在请求提权以创建开始菜单快捷方式");
             if (CreateElevated(name)) return true;
             Log.Warn("提权创建开始菜单快捷方式未完成（可能被取消）");
             return false;
-        }
-
-        try
-        {
-            var viaCom = CreateWithCom(name);
-            if (viaCom) return true;
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("WScript.Shell 创建快捷方式失败，改用 PowerShell: " + ex.Message);
         }
 
         return CreateWithPowerShell(name);
@@ -60,11 +76,11 @@ public static class StartMenuShortcut
     {
         try
         {
-            var script = BuildScript(name);
-            if (script is null) return false;
+            var encoded = BuildEncodedScript(name);
+            if (encoded is null) return false;
 
-            var info = new ProcessStartInfo("powershell.exe",
-                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script + "\"")
+            var info = new ProcessStartInfo(PowerShellExe,
+                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded)
             {
                 UseShellExecute = true,
                 Verb = "runas",
@@ -97,20 +113,29 @@ public static class StartMenuShortcut
     /// <summary>PowerShell snippet that writes the shortcut; null when the exe path is unknown.</summary>
     private static string? BuildScript(string name)
     {
+        if (!PathGuard.IsSafeSegment(name)) return null;
         var target = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
         if (string.IsNullOrWhiteSpace(target)) return null;
 
         var link = PathFor(name);
+        var dir = Path.GetDirectoryName(link) ?? ProgramsDirectory;
         var workDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        string Quote(string value) => value.Replace("'", "''");
+        static string Quote(string value) => value.Replace("'", "''");
 
-        return "$ws=New-Object -ComObject WScript.Shell;" +
+        return $"New-Item -ItemType Directory -Force -Path '{Quote(dir)}' | Out-Null;" +
+               "$ws=New-Object -ComObject WScript.Shell;" +
                $"$s=$ws.CreateShortcut('{Quote(link)}');" +
                $"$s.TargetPath='{Quote(target)}';" +
                $"$s.WorkingDirectory='{Quote(workDir)}';" +
                $"$s.IconLocation='{Quote(target)},0';" +
                "$s.Description='剑星 MOD 管理器';" +
                "$s.Save()";
+    }
+
+    private static string? BuildEncodedScript(string name)
+    {
+        var script = BuildScript(name);
+        return script is null ? null : Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
     }
 
     private static bool CreateWithCom(string name)
@@ -153,22 +178,27 @@ public static class StartMenuShortcut
     /// <summary>Fallback for hosts where the WScript COM object cannot create the link.</summary>
     private static bool CreateWithPowerShell(string name)
     {
-        var script = BuildScript(name);
-        if (script is null) return false;
+        var encoded = BuildEncodedScript(name);
+        if (encoded is null) return false;
 
         try
         {
-            var info = new ProcessStartInfo("powershell.exe",
-                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script + "\"")
+            var info = new ProcessStartInfo(PowerShellExe)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
-                RedirectStandardOutput = true,
             };
+            info.ArgumentList.Add("-NoProfile");
+            info.ArgumentList.Add("-NonInteractive");
+            info.ArgumentList.Add("-ExecutionPolicy");
+            info.ArgumentList.Add("Bypass");
+            info.ArgumentList.Add("-EncodedCommand");
+            info.ArgumentList.Add(encoded);
 
             using var process = Process.Start(info);
             if (process is null) return false;
+            var stderrTask = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(30000))
             {
                 try { process.Kill(true); } catch { }
@@ -178,7 +208,7 @@ public static class StartMenuShortcut
             var ok = File.Exists(PathFor(name));
             if (!ok)
             {
-                var error = process.StandardError.ReadToEnd().Trim();
+                var error = stderrTask.Wait(2000) ? stderrTask.Result.Trim() : "";
                 Log.Warn("PowerShell 创建快捷方式失败（退出码 " + process.ExitCode + "）: " + error);
             }
             else
@@ -201,10 +231,11 @@ public static class StartMenuShortcut
     {
         try
         {
+            if (!PathGuard.IsSafeSegment(name)) return false;
             var path = PathFor(name);
             if (File.Exists(path))
             {
-                File.Delete(path);
+                FileSafe.DeleteFileForce(path);
                 Log.Info("已删除开始菜单快捷方式: " + path);
             }
             return !File.Exists(path);

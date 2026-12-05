@@ -150,6 +150,9 @@ public sealed class AppConfig
 
     public string NexusGameDomain { get; set; } = "stellarblade";
 
+    /// <summary>Nexus browse adult content filter: "include" (all), "exclude" (hide adult), or "only" (adult only).</summary>
+    public string NexusAdultFilter { get; set; } = "include";
+
     /// <summary>Ask for administrator rights on startup (relaunches itself elevated).</summary>
     public bool ElevateOnStartup { get; set; } = true;
 
@@ -213,6 +216,13 @@ public sealed class AppConfig
 public sealed class DeployState
 {
     public Dictionary<string, DeployedMod> Mods { get; set; } = new();
+
+    /// <summary>
+    /// Target path -> backup path for original game files overwritten by any enabled mod.
+    /// Indexed by target rather than a single mod id so disabling the earliest overlapping mod
+    /// (e.g. during RedeployAll) never drops the backup before the last overlapping mod disables.
+    /// </summary>
+    public Dictionary<string, string> VanillaBackups { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class DeployedMod

@@ -55,8 +55,13 @@ public static class ProfileStore
 
     public static void Save(ModProfile profile)
     {
+        if (!PathGuard.IsSafeSegment(profile.Id))
+        {
+            throw new InvalidOperationException("非法方案 Id: " + profile.Id);
+        }
         Directory.CreateDirectory(DirectoryPath);
-        FileSafe.WriteAllText(Path.Combine(DirectoryPath, profile.Id + ".json"),
+        var path = PathGuard.EnsureUnderRoot(DirectoryPath, Path.Combine(DirectoryPath, profile.Id + ".json"), "ProfileStore.Save");
+        FileSafe.WriteAllText(path,
             JsonSerializer.Serialize(profile, new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -64,8 +69,13 @@ public static class ProfileStore
     {
         try
         {
-            var path = Path.Combine(DirectoryPath, id + ".json");
-            if (File.Exists(path)) File.Delete(path);
+            if (!PathGuard.IsSafeSegment(id))
+            {
+                Log.Warn("拒绝删除非法方案 Id: " + id);
+                return;
+            }
+            var path = PathGuard.EnsureUnderRoot(DirectoryPath, Path.Combine(DirectoryPath, id + ".json"), "ProfileStore.Delete");
+            FileSafe.DeleteFileForce(path);
         }
         catch (Exception ex)
         {
@@ -97,30 +107,55 @@ public static class ProfileStore
             return (-1, 0);
         }
 
-        var entries = profile.Entries.ToDictionary(e => e.ModId, StringComparer.OrdinalIgnoreCase);
-
-        foreach (var mod in state.Library.ToList())
+        // Deduplicate by ModId (last entry wins) so malformed profiles never throw ArgumentException.
+        var entries = new Dictionary<string, ProfileEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in profile.Entries)
         {
-            if (state.IsEnabled(mod.Id) && (!entries.TryGetValue(mod.Id, out var entry) || !entry.Enabled))
+            if (!string.IsNullOrWhiteSpace(e.ModId))
             {
-                Deployer.Undeploy(mod.Id);
+                entries[e.ModId] = e;
             }
         }
 
+        // Disable mods not enabled in the target profile, plus any orphaned deployed records.
+        var libraryIds = state.Library.Select(m => m.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        List<string> currentlyDeployed;
+        lock (Deployer.StateSyncRoot)
+        {
+            currentlyDeployed = state.Deployed.Mods.Keys.ToList();
+        }
+        foreach (var deployedId in currentlyDeployed)
+        {
+            if (!libraryIds.Contains(deployedId) ||
+                !entries.TryGetValue(deployedId, out var entry) || !entry.Enabled)
+            {
+                Deployer.Undeploy(deployedId);
+            }
+        }
+
+        // Track already-enabled mods whose priority changed so their PAK prefixes and conflict order update on disk.
+        var priorityChangedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var mod in state.Library)
         {
             if (!entries.TryGetValue(mod.Id, out var entry)) continue;
             if (mod.Priority != entry.Priority)
             {
+                if (state.IsEnabled(mod.Id)) priorityChangedIds.Add(mod.Id);
                 mod.Priority = entry.Priority;
                 ModStore.Save(mod);
             }
         }
         state.ReloadLibrary();
 
+        // Undeploy priority-changed mods before re-deploying in the new priority order.
+        foreach (var id in priorityChangedIds)
+        {
+            Deployer.Undeploy(id);
+        }
+
         var enabled = 0;
         var failed = 0;
-        foreach (var entry in profile.Entries.Where(e => e.Enabled).OrderBy(e => e.Priority))
+        foreach (var entry in entries.Values.Where(e => e.Enabled).OrderBy(e => e.Priority))
         {
             var mod = state.Library.FirstOrDefault(m => m.Id == entry.ModId);
             if (mod is null) continue;

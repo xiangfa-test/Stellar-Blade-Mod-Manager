@@ -41,6 +41,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private static readonly Queue<string> Pending = new();
     private static readonly object PendingLock = new();
+    private bool _drainingPending;
 
     /// <summary>Queue a collection to open (safe before the page exists).</summary>
     public static void QueueOpen(string input)
@@ -53,16 +54,46 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     public void HandlePendingOpen()
     {
-        if (!IsLoaded) return;
-        while (true)
+        if (!IsLoaded || _drainingPending) return;
+        UiTask.Safe(DrainPendingOpenAsync);
+    }
+
+    private async Task DrainPendingOpenAsync()
+    {
+        if (_drainingPending) return;
+        _drainingPending = true;
+        try
         {
-            string next;
+            while (true)
+            {
+                string next;
+                lock (PendingLock)
+                {
+                    if (Pending.Count == 0) return;
+                    next = Pending.Dequeue();
+                }
+                try
+                {
+                    await LoadAsync(next);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("打开合集失败", ex);
+                }
+            }
+        }
+        finally
+        {
+            _drainingPending = false;
+            bool hasMore;
             lock (PendingLock)
             {
-                if (Pending.Count == 0) return;
-                next = Pending.Dequeue();
+                hasMore = Pending.Count > 0;
             }
-            UiTask.Safe(() => LoadAsync(next));
+            if (hasMore && IsLoaded)
+            {
+                UiTask.Safe(DrainPendingOpenAsync);
+            }
         }
     }
 
@@ -207,6 +238,16 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
         }
     }
 
+    private void CollectionMod_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not CollectionModRow row || row.ModId <= 0) return;
+        Frame.Navigate(typeof(NexusDetailPage), new NexusDetailArgs
+        {
+            ModId = row.ModId,
+            Name = row.Name,
+        });
+    }
+
     private async void RevisionBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressRevision || _collection is null) return;
@@ -231,68 +272,74 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void Install_Click(object sender, RoutedEventArgs e)
     {
-        if (_collection is null) return;
-
-        if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
-        {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = Localization.T("需要 Nexus API Key"),
-                Content = new TextBlock
-                {
-                    TextWrapping = TextWrapping.Wrap,
-                    Text = Localization.T("合集批量下载需要 Nexus API Key（设置 → 网络与集成）。") + "\n" +
-                           Localization.T("Nexus 的直链接口通常要求 Premium 账号；免费账号可以先「复制模组链接」再手动下载。"),
-                },
-                PrimaryButtonText = Localization.T("复制模组链接"),
-                CloseButtonText = Localization.T("关闭"),
-            };
-            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) == ContentDialogResult.Primary)
-            {
-                CopyLinks();
-            }
-            return;
-        }
-
-        var options = new CollectionInstallOptions(
-            IncludeOptionalBox.IsChecked == true,
-            EnableAfterBox.IsChecked == true,
-            SkipInstalledBox.IsChecked == true);
-
-        _cts = new CancellationTokenSource();
-        SetRunning(true);
-        InstallProgress.Visibility = Visibility.Visible;
-        InstallProgress.Value = 0;
-        InstallProgress.Maximum = 1;
-        ProgressText.Text = Localization.T("准备下载…");
-
-        var progress = new Progress<CollectionInstallProgress>(p =>
-        {
-            InstallProgress.Maximum = Math.Max(1, p.Total);
-            InstallProgress.Value = p.Done;
-            ProgressText.Text = $"{p.Done}/{p.Total}" +
-                                (string.IsNullOrWhiteSpace(p.Current) ? "" : $"  {p.Current}") +
-                                (string.IsNullOrWhiteSpace(p.Status) ? "" : $"  ·  {p.Status}");
-        });
-
         try
         {
-            var report = await CollectionInstaller.InstallAsync(_collection, options, progress, _cts.Token);
-            await ShowReportAsync(_collection, report);
+            if (_collection is null) return;
+
+            if (string.IsNullOrWhiteSpace(State.Config.NexusApiKey))
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = Localization.T("需要 Nexus API Key"),
+                    Content = new TextBlock
+                    {
+                        TextWrapping = TextWrapping.Wrap,
+                        Text = Localization.T("合集批量下载需要 Nexus API Key（设置 → 网络与集成）。") + "\n" +
+                               Localization.T("Nexus 的直链接口通常要求 Premium 账号；免费账号可以先「复制模组链接」再手动下载。"),
+                    },
+                    PrimaryButtonText = Localization.T("复制模组链接"),
+                    CloseButtonText = Localization.T("关闭"),
+                };
+                if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) == ContentDialogResult.Primary)
+                {
+                    CopyLinks();
+                }
+                return;
+            }
+
+            var options = new CollectionInstallOptions(
+                IncludeOptionalBox.IsChecked == true,
+                EnableAfterBox.IsChecked == true,
+                SkipInstalledBox.IsChecked == true);
+
+            _cts = new CancellationTokenSource();
+            SetRunning(true);
+            InstallProgress.Visibility = Visibility.Visible;
+            InstallProgress.Value = 0;
+            InstallProgress.Maximum = 1;
+            ProgressText.Text = Localization.T("准备下载…");
+
+            var progress = new Progress<CollectionInstallProgress>(p =>
+            {
+                InstallProgress.Maximum = Math.Max(1, p.Total);
+                InstallProgress.Value = p.Done;
+                ProgressText.Text = $"{p.Done}/{p.Total}" +
+                                    (string.IsNullOrWhiteSpace(p.Current) ? "" : $"  {p.Current}") +
+                                    (string.IsNullOrWhiteSpace(p.Status) ? "" : $"  ·  {p.Status}");
+            });
+
+            try
+            {
+                var report = await CollectionInstaller.InstallAsync(_collection, options, progress, _cts.Token);
+                await ShowReportAsync(_collection, report);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("安装合集失败", ex);
+                ProgressText.Text = Localization.T("安装失败: ") + ex.Message;
+            }
+            finally
+            {
+                SetRunning(false);
+                _cts?.Dispose();
+                _cts = null;
+                RefreshInstalled();
+                if (_collection is not null) RefreshMods(_collection);
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("安装合集失败", ex);
-            ProgressText.Text = Localization.T("安装失败: ") + ex.Message;
-        }
-        finally
-        {
-            SetRunning(false);
-            _cts?.Dispose();
-            _cts = null;
-            RefreshInstalled();
-            if (_collection is not null) RefreshMods(_collection);
+            Log.Error("界面操作失败: Install_Click", ex);
         }
     }
 
@@ -307,7 +354,7 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
         InstallButton.IsEnabled = !running;
         ParseButton.IsEnabled = !running;
         CancelButton.IsEnabled = running;
-        IncludeOptionalBox.IsEnabled = !running;
+        IncludeOptionalBox.IsEnabled = !running && (_collection?.OptionalCount ?? 0) > 0;
         SkipInstalledBox.IsEnabled = !running;
         EnableAfterBox.IsEnabled = !running;
     }
@@ -336,7 +383,6 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
         var hasErrors = report.Failed > 0 || report.Errors.Count > 0;
         var dialog = new ContentDialog
         {
-            XamlRoot = XamlRoot,
             Title = hasErrors ? Localization.T("合集安装完成（有失败）") : Localization.T("合集安装完成"),
             Content = new ScrollViewer
             {
@@ -380,15 +426,15 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void OpenPage_Click(object sender, RoutedEventArgs e)
     {
-        var url = _collection?.PageUrl;
-        if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(UrlBox.Text))
-        {
-            url = UrlBox.Text.Trim();
-        }
-        if (string.IsNullOrWhiteSpace(url)) return;
         try
         {
-            await Launcher.LaunchUriAsync(new Uri(url));
+            var url = _collection?.PageUrl;
+            if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(UrlBox.Text))
+            {
+                url = UrlBox.Text.Trim();
+            }
+            if (string.IsNullOrWhiteSpace(url)) return;
+            await SafeUri.LaunchHttpAsync(url);
         }
         catch (Exception ex)
         {
@@ -495,46 +541,62 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void ActivateInstalled_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
-
         try
         {
-        var (enabled, failed, errors) = CollectionInstaller.Activate(tag, exclusive: true);
-        RefreshInstalled();
-        var message = $"已启用「{tag["合集:".Length..]}」：{enabled} 个模组" +
-                      (failed > 0 ? $"，{failed} 个失败" : "") +
-                      "。其它合集的模组已停用。";
-        if (errors.Count > 0)
-        {
-            message += Environment.NewLine + string.Join(Environment.NewLine, errors.Take(6));
-        }
-        StatusLine.Text = message;
+            if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
+            if (sender is Button btn) btn.IsEnabled = false;
+            try
+            {
+                StatusLine.Text = Localization.T("正在启用合集…");
+                var (enabled, failed, errors) = await Task.Run(() => CollectionInstaller.Activate(tag, exclusive: true));
+                RefreshInstalled();
+                var name = tag.StartsWith("合集:", StringComparison.OrdinalIgnoreCase) ? tag["合集:".Length..] : tag;
+                var message = string.Format(Localization.T("已启用「{0}」：{1} 个模组"), name, enabled) +
+                              (failed > 0 ? string.Format(Localization.T("，{0} 个失败"), failed) : "") +
+                              Localization.T("。其它合集的模组已停用。");
+                if (errors.Count > 0)
+                {
+                    message += Environment.NewLine + string.Join(Environment.NewLine, errors.Take(6));
+                }
+                StatusLine.Text = message;
+            }
+            finally
+            {
+                if (sender is Button b) b.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {
             Log.Error("启用合集失败", ex);
             StatusLine.Text = Localization.T("启用合集失败: ") + ex.Message;
         }
-        await Task.CompletedTask;
     }
 
     private async void DeactivateInstalled_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
-
         try
         {
-        var (disabled, errors) = CollectionInstaller.Deactivate(tag);
-        RefreshInstalled();
-        StatusLine.Text = $"已停用「{tag["合集:".Length..]}」：{disabled} 个模组" +
-                          (errors.Count > 0 ? $"（{errors.Count} 个失败）" : "") + "。";
+            if (sender is not Button { Tag: string tag } || string.IsNullOrWhiteSpace(tag)) return;
+            if (sender is Button btn) btn.IsEnabled = false;
+            try
+            {
+                StatusLine.Text = Localization.T("正在停用合集…");
+                var (disabled, errors) = await Task.Run(() => CollectionInstaller.Deactivate(tag));
+                RefreshInstalled();
+                var name = tag.StartsWith("合集:", StringComparison.OrdinalIgnoreCase) ? tag["合集:".Length..] : tag;
+                StatusLine.Text = string.Format(Localization.T("已停用「{0}」：{1} 个模组"), name, disabled) +
+                                  (errors.Count > 0 ? string.Format(Localization.T("（{0} 个失败）"), errors.Count) : "") + "。";
+            }
+            finally
+            {
+                if (sender is Button b) b.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {
             Log.Error("停用合集失败", ex);
             StatusLine.Text = Localization.T("停用合集失败: ") + ex.Message;
         }
-        await Task.CompletedTask;
     }
 
     private void FilterInstalled_Click(object sender, RoutedEventArgs e)

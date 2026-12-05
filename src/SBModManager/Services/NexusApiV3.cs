@@ -10,24 +10,26 @@ public static class NexusApiV3
 {
     private const string BaseUrl = "https://api.nexusmods.com/v3";
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(2) };
+    private static HttpClient Http => HttpClients.NexusApi;
 
     public sealed class SearchPage
     {
         public List<NexusModSummary> Mods { get; init; } = new();
+        public int RawCount { get; init; }
         public int TotalCount { get; init; }
     }
 
     /// <summary>Search is public (no API key needed); a key only filters blocked content.</summary>
     public static async Task<SearchPage> SearchAsync(string domain, string sortField, int page, int pageSize,
-        string? apiKey, string? query, CancellationToken ct = default)
+        string? apiKey, string? query, CancellationToken ct = default, string adultFilter = "include")
     {
+        var adultMode = adultFilter is "exclude" or "only" ? adultFilter : "include";
         var body = new
         {
             filters = new
             {
                 games = new[] { domain },
-                include_adult = true,
+                adult = adultMode,
             },
             sort = new
             {
@@ -36,8 +38,9 @@ public static class NexusApiV3
             },
             pagination = new
             {
+                type = "page",
                 page,
-                page_size = Math.Clamp(pageSize, 1, 100),
+                page_size = Math.Clamp(pageSize, 1, 50),
             },
         };
 
@@ -71,10 +74,12 @@ public static class NexusApiV3
             total = totalValue;
         }
 
+        var rawCount = 0;
         var list = new List<NexusModSummary>();
         foreach (var item in mods.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) continue;
+            rawCount++;
             var summary = GetString(item, "summary");
             if (!string.IsNullOrWhiteSpace(query) &&
                 !(GetString(item, "name").Contains(query, StringComparison.OrdinalIgnoreCase) ||
@@ -101,12 +106,12 @@ public static class NexusApiV3
             });
         }
 
-        return new SearchPage { Mods = list, TotalCount = total };
+        return new SearchPage { Mods = list, RawCount = rawCount, TotalCount = total };
     }
 
     /// <summary>Mod detail; description is raw BBCode.</summary>
     public static async Task<NexusModDetail?> GetModAsync(string domain, int modId, string apiKey,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool includeFiles = true)
     {
         var url = $"{BaseUrl}/games/{Uri.EscapeDataString(domain)}/mods/{modId}";
         var (ok, text) = await GetAsync(url, apiKey, ct).ConfigureAwait(false);
@@ -118,7 +123,12 @@ public static class NexusApiV3
             return null;
         }
 
+        var globalId = GetIdString(data, "id");
         var stats = data.TryGetProperty("stats", out var statsNode) ? statsNode : default;
+        var files = includeFiles && !string.IsNullOrWhiteSpace(globalId)
+            ? await GetFileVersionsByGlobalIdAsync(globalId, apiKey, ct).ConfigureAwait(false)
+            : new List<NexusFileInfo>();
+
         return new NexusModDetail
         {
             ModId = GetInt(data, "game_scoped_id") is var id && id > 0 ? id : modId,
@@ -126,6 +136,7 @@ public static class NexusApiV3
             Description = GetString(data, "description"),
             Author = GetString(data, "author"),
             Version = GetString(data, "version"),
+            PictureUrl = GetString(data, "thumbnail_url"),
             Category = data.TryGetProperty("category", out var category) && category.ValueKind == JsonValueKind.Object
                 ? GetString(category, "name")
                 : "",
@@ -135,16 +146,34 @@ public static class NexusApiV3
             Tags = data.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array
                 ? tags.EnumerateArray().Select(t => GetString(t, "name")).Where(n => n.Length > 0).ToList()
                 : new List<string>(),
-            Files = await GetFileVersionsAsync(domain, modId, apiKey, ct).ConfigureAwait(false),
+            Files = files,
         };
     }
 
-    /// <summary>Flatten mod files into their downloadable versions (main/update/optional/misc).</summary>
+    /// <summary>Flatten mod files into their downloadable versions (resolving the global v3 mod id first).</summary>
     public static async Task<List<NexusFileInfo>> GetFileVersionsAsync(string domain, int modId, string apiKey,
         CancellationToken ct = default)
     {
+        var url = $"{BaseUrl}/games/{Uri.EscapeDataString(domain)}/mods/{modId}";
+        var (ok, text) = await GetAsync(url, apiKey, ct).ConfigureAwait(false);
+        if (!ok) return new List<NexusFileInfo>();
+
+        using var doc = JsonDocument.Parse(text);
+        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+        {
+            return new List<NexusFileInfo>();
+        }
+        var globalId = GetIdString(data, "id");
+        if (string.IsNullOrWhiteSpace(globalId)) return new List<NexusFileInfo>();
+        return await GetFileVersionsByGlobalIdAsync(globalId, apiKey, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<List<NexusFileInfo>> GetFileVersionsByGlobalIdAsync(string globalModId, string apiKey,
+        CancellationToken ct)
+    {
         var result = new List<NexusFileInfo>();
-        var (ok, text) = await GetAsync($"{BaseUrl}/mods/{modId}/files", apiKey, ct).ConfigureAwait(false);
+        var (ok, text) = await GetAsync($"{BaseUrl}/mods/{Uri.EscapeDataString(globalModId)}/files", apiKey, ct)
+            .ConfigureAwait(false);
         if (!ok) return result;
 
         using var doc = JsonDocument.Parse(text);
@@ -242,8 +271,18 @@ public static class NexusApiV3
         {
             request.Headers.TryAddWithoutValidation("apikey", apiKey);
         }
-        request.Headers.UserAgent.ParseAdd("SBModManager/1.12");
         request.Headers.Accept.ParseAdd("application/json");
+    }
+
+    private static string GetIdString(JsonElement element, string property)
+    {
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(property, out var value)) return "";
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString() ?? "",
+            JsonValueKind.Number => value.TryGetInt64(out var n) ? n.ToString() : value.GetRawText(),
+            _ => "",
+        };
     }
 
     private static long ParseTimestamp(string value)

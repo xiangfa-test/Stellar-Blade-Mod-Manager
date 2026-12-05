@@ -9,6 +9,7 @@ namespace SBModManager.Views;
 public sealed partial class SettingsPage : Page, ILanguageAwarePage
 {
     private bool _loading;
+    private bool _migratingLibrary;
 
     public SettingsPage()
     {
@@ -42,8 +43,27 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
             StartMenuToggle.IsOn = StartMenuShortcut.Exists();
             LanguageBox.SelectedIndex = (State.Config.Language == "en-US") ? 1 : 0;
             DebugToggle.IsOn = State.Config.ShowDebugPage;
-            LibraryPathText.Text = Localization.T("模组库:") + " " + AppPaths.ModsRoot;
-            DataPathText.Text = Localization.T("数据目录:") + " " + AppPaths.Root;
+            DataPathText.Text = AppPaths.Root;
+            if (!string.IsNullOrWhiteSpace(AppPaths.LibraryFallbackWarning))
+            {
+                LibraryDirText.Text = string.Format(
+                    Localization.T("当前（已回退默认）: {0}（原配置 {1} 不可用）"),
+                    AppPaths.ModsRoot,
+                    State.Config.LibraryDir ?? "");
+            }
+            else if (AppPaths.IsCustomModsRoot)
+            {
+                LibraryDirText.Text = Localization.T("当前（自定义）:") + " " + AppPaths.ModsRoot;
+            }
+            else
+            {
+                LibraryDirText.Text = string.Format(
+                    Localization.T("当前（默认）: {0} — 建议改到与游戏同盘以节省 C 盘空间并启用硬链接。"),
+                    AppPaths.ModsRoot);
+            }
+            ResetLibraryButton.IsEnabled = !_migratingLibrary &&
+                (AppPaths.IsCustomModsRoot || !string.IsNullOrWhiteSpace(State.Config.LibraryDir));
+            BrowseLibraryButton.IsEnabled = !_migratingLibrary;
             ThemeBox.SelectedIndex = State.Config.Theme switch
             {
                 "light" => 1,
@@ -99,6 +119,156 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
         State.Config.AutoDetectGame = true;
         State.SaveConfig();
         Log.Info("设置游戏目录: " + dir);
+    }
+
+    private async void BrowseLibrary_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_migratingLibrary) return;
+            var hwnd = App.MainWindow is null
+                ? IntPtr.Zero
+                : WinRT.Interop.WindowNative.GetWindowHandle(App.MainWindow);
+            var folder = FileDialogService.PickFolder(hwnd, Localization.T("选择模组库存储目录"));
+            if (string.IsNullOrWhiteSpace(folder)) return;
+            await SwitchLibraryDirAsync(folder);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("更改模组库目录失败", ex);
+            ShowError(Localization.T("更改模组库目录失败:") + " " + ex.Message);
+        }
+    }
+
+    private async void ResetLibrary_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (_migratingLibrary) return;
+            await SwitchLibraryDirAsync(null);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("恢复默认模组库目录失败", ex);
+            ShowError(Localization.T("更改模组库目录失败:") + " " + ex.Message);
+        }
+    }
+
+    private async Task SwitchLibraryDirAsync(string? targetDir)
+    {
+        var reset = string.IsNullOrWhiteSpace(targetDir);
+        var desired = reset ? AppPaths.DefaultModsRoot : targetDir!;
+
+        // If the configured custom dir was unavailable and we are already using default, resetting just clears the broken config.
+        if (reset && !AppPaths.IsCustomModsRoot && !string.IsNullOrWhiteSpace(State.Config.LibraryDir))
+        {
+            State.Config.LibraryDir = null;
+            AppPaths.SetCustomModsRoot(null);
+            State.SaveConfig();
+            LoadSettings();
+            ShowInfo(Localization.T("模组库已更新"), Localization.T("已恢复为默认模组库目录。"));
+            return;
+        }
+
+        var validationError = LibraryLocationService.ValidateTarget(desired, State.GameDir, AppPaths.ModsRoot);
+        if (validationError is not null)
+        {
+            ShowError(validationError);
+            return;
+        }
+
+        var existingMods = LibraryLocationService.CountModsIn(AppPaths.ModsRoot);
+        var migrateExisting = false;
+
+        if (existingMods > 0)
+        {
+            var canMigrate = !LibraryLocationService.IsParentOrChild(AppPaths.ModsRoot, desired);
+            var body = string.Format(
+                Localization.T("当前模组库中有 {0} 个已导入模组：\n\n原目录：{1}\n新目录：{2}"),
+                existingMods, AppPaths.ModsRoot, desired);
+            if (canMigrate)
+            {
+                body += "\n\n" + Localization.T("• 迁移现有模组：安全复制到新目录并更新已启用模组的部署，再清理旧目录。\n• 仅切换路径：保留原目录文件不变，直接读取新目录中的模组。");
+            }
+            else
+            {
+                body += "\n\n" + Localization.T("提示：新旧目录存在父子包含关系，不能自动迁移文件，仅支持直接切换路径。");
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = reset ? Localization.T("恢复默认模组库目录") : Localization.T("更改模组库目录"),
+                Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = canMigrate ? Localization.T("迁移现有模组并切换") : Localization.T("仅切换路径"),
+                SecondaryButtonText = canMigrate ? Localization.T("仅切换路径") : "",
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            var choice = await Ui.Dialogs.ShowAsync(dialog, XamlRoot);
+            if (choice == ContentDialogResult.None) return;
+            migrateExisting = canMigrate && choice == ContentDialogResult.Primary;
+        }
+
+        _migratingLibrary = true;
+        BrowseLibraryButton.IsEnabled = false;
+        ResetLibraryButton.IsEnabled = false;
+        LibraryMigrateProgress.Visibility = Visibility.Visible;
+        LibraryMigrateProgress.IsIndeterminate = !migrateExisting;
+        LibraryMigrateProgress.Value = 0;
+        LibraryDirText.Text = migrateExisting
+            ? Localization.T("正在迁移模组库，请勿关闭程序…")
+            : Localization.T("正在切换模组库目录…");
+
+        try
+        {
+            var progress = new Progress<(int Done, int Total, string Name)>(p =>
+            {
+                if (p.Total > 0)
+                {
+                    LibraryMigrateProgress.IsIndeterminate = false;
+                    LibraryMigrateProgress.Value = p.Done * 100.0 / p.Total;
+                    LibraryDirText.Text = string.Format(
+                        Localization.T("正在迁移模组（{0}/{1}）…"), p.Done, p.Total);
+                }
+            });
+
+            var result = await Task.Run(() => LibraryLocationService.SwitchTo(targetDir, migrateExisting, progress));
+            if (!result.Success)
+            {
+                ShowError(result.Error ?? Localization.T("未知错误"));
+                return;
+            }
+
+            var lines = new List<string>
+            {
+                string.Format(Localization.T("模组库目录已切换为：\n{0}"), result.NewPath),
+            };
+            if (migrateExisting)
+            {
+                lines.Add(string.Format(Localization.T("已迁移 {0} 个模组。"), result.MigratedCount));
+                if (result.SkippedCount > 0)
+                {
+                    lines.Add(string.Format(Localization.T("跳过 {0} 个目标目录中已存在的同 ID 模组。"), result.SkippedCount));
+                }
+            }
+            if (result.Redeployed)
+            {
+                lines.Add(Localization.T("已自动重建已启用模组的部署。"));
+            }
+            if (result.Warnings.Count > 0)
+            {
+                lines.Add("");
+                lines.AddRange(result.Warnings.Take(5));
+            }
+            ShowInfo(Localization.T("模组库已更新"), string.Join("\n", lines));
+        }
+        finally
+        {
+            _migratingLibrary = false;
+            LibraryMigrateProgress.IsIndeterminate = false;
+            LibraryMigrateProgress.Visibility = Visibility.Collapsed;
+            LoadSettings();
+        }
     }
 
     private void Validate_Click(object sender, RoutedEventArgs e)
@@ -170,6 +340,8 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
     }
 
     private void OpenLibrary_Click(object sender, RoutedEventArgs e) => GameLocator.OpenFolder(AppPaths.ModsRoot);
+
+    private void OpenDataDir_Click(object sender, RoutedEventArgs e) => GameLocator.OpenFolder(AppPaths.Root);
 
     private void OpenModsFolder_Click(object sender, RoutedEventArgs e)
     {
@@ -285,57 +457,63 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
 
     private async void ApplyUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (_pendingUpdate is not { IsNewer: true, Package: not null } update)
-        {
-            return;
-        }
-
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = Localization.T("更新到 ") + update.Tag,
-            Content = new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap,
-                Text = string.Format(Localization.T("将下载 {0}，校验 SHA256 后关闭管理器、覆盖程序文件并自动重启。"), update.Package.Name) + "\n" +
-                       Localization.T("模组库、设置和游戏目录都不会受影响；更新期间请不要强制结束进程。"),
-            },
-            PrimaryButtonText = Localization.T("下载并更新"),
-            CloseButtonText = Localization.T("取消"),
-            DefaultButton = ContentDialogButton.Primary,
-        };
-        if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary)
-        {
-            return;
-        }
-
-        ApplyUpdateButton.IsEnabled = false;
-        CheckUpdateButton.IsEnabled = false;
-        UpdateProgress.Visibility = Visibility.Visible;
-        UpdateProgress.IsIndeterminate = false;
-        UpdateProgress.Value = 0;
         try
         {
-            var progress = new Progress<double>(percent =>
+            if (_pendingUpdate is not { IsNewer: true, Package: not null } update)
             {
-                UpdateStatusText.Text = string.Format(Localization.T("下载中 {0}%…"), percent.ToString("0"));
-                UpdateProgress.Value = percent;
-            });
-            var staged = await AppUpdater.PrepareAsync(update, progress);
-            UpdateStatusText.Text = Localization.T("更新已下载，正在重启应用…");
-            UpdateProgress.IsIndeterminate = true;
-            AppUpdater.StartUpdater(staged);
-            await Task.Delay(600);
-            Application.Current.Exit();
+                return;
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = Localization.T("更新到 ") + update.Tag,
+                Content = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    Text = string.Format(Localization.T("将下载 {0}，校验 SHA256 后关闭管理器、覆盖程序文件并自动重启。"), update.Package.Name) + "\n" +
+                           Localization.T("模组库、设置和游戏目录都不会受影响；更新期间请不要强制结束进程。"),
+                },
+                PrimaryButtonText = Localization.T("下载并更新"),
+                CloseButtonText = Localization.T("取消"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) != ContentDialogResult.Primary)
+            {
+                return;
+            }
+
+            ApplyUpdateButton.IsEnabled = false;
+            CheckUpdateButton.IsEnabled = false;
+            UpdateProgress.Visibility = Visibility.Visible;
+            UpdateProgress.IsIndeterminate = false;
+            UpdateProgress.Value = 0;
+            try
+            {
+                var progress = new Progress<double>(percent =>
+                {
+                    UpdateStatusText.Text = string.Format(Localization.T("下载中 {0}%…"), percent.ToString("0"));
+                    UpdateProgress.Value = percent;
+                });
+                var staged = await AppUpdater.PrepareAsync(update, progress);
+                UpdateStatusText.Text = Localization.T("更新已下载，正在重启应用…");
+                UpdateProgress.IsIndeterminate = true;
+                AppUpdater.StartUpdater(staged);
+                await Task.Delay(600);
+                Application.Current.Exit();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("应用更新失败", ex);
+                UpdateStatusText.Text = Localization.T("更新失败:") + " " + ex.Message;
+                UpdateProgress.IsIndeterminate = false;
+                UpdateProgress.Visibility = Visibility.Collapsed;
+                ApplyUpdateButton.IsEnabled = true;
+                CheckUpdateButton.IsEnabled = true;
+            }
         }
         catch (Exception ex)
         {
-            Log.Error("应用更新失败", ex);
-            UpdateStatusText.Text = Localization.T("更新失败:") + " " + ex.Message;
-            UpdateProgress.IsIndeterminate = false;
-            UpdateProgress.Visibility = Visibility.Collapsed;
-            ApplyUpdateButton.IsEnabled = true;
-            CheckUpdateButton.IsEnabled = true;
+            Log.Error("界面操作失败: ApplyUpdate_Click", ex);
         }
     }
 
@@ -426,7 +604,7 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
         {
             url = $"https://github.com/{AppUpdater.Repository}/releases/latest";
         }
-        await Launcher.LaunchUriAsync(new Uri(url));
+        await Ui.SafeUri.LaunchHttpAsync(url);
         }
         catch (Exception ex)
         {

@@ -111,19 +111,25 @@ public static class Ue4ssCompatFix
             if (!File.Exists(source)) continue;
 
             var disabled = Path.Combine(status.SignatureDir, DisabledPrefix + signature);
+            var backup = BackupPathFor(status.SignatureDir, signature);
+            var createdBackup = false;
             try
             {
                 // Keep a copy first: if anything below fails the original must still exist.
-                var backup = BackupPathFor(status.SignatureDir, signature);
                 try
                 {
+                    var existedBefore = File.Exists(backup);
+                    FileSafe.ClearReadOnly(backup);
                     File.Copy(source, backup, overwrite: true);
+                    createdBackup = !existedBefore;
                 }
                 catch (Exception copyEx)
                 {
                     Log.Warn("备份 UE4SS 签名失败（继续尝试重命名）: " + copyEx.Message);
                 }
 
+                FileSafe.ClearReadOnly(source);
+                FileSafe.ClearReadOnly(disabled);
                 File.Move(source, disabled, overwrite: true);
                 changed++;
                 details.Add($"{signature} → {DisabledPrefix}{signature}");
@@ -131,6 +137,10 @@ public static class Ue4ssCompatFix
             }
             catch (Exception ex)
             {
+                if (createdBackup)
+                {
+                    try { FileSafe.DeleteFileForce(backup); } catch { /* ignore */ }
+                }
                 Log.Error($"禁用 UE4SS 签名失败 {source}", ex);
                 message = Localization.T("改名失败：") + ex.Message;
                 return changed;
@@ -162,6 +172,8 @@ public static class Ue4ssCompatFix
             var original = Path.Combine(status.SignatureDir, signature);
             try
             {
+                FileSafe.ClearReadOnly(disabled);
+                FileSafe.ClearReadOnly(original);
                 File.Move(disabled, original, overwrite: true);
                 changed++;
                 Log.Info($"已恢复 UE4SS 签名: {disabled} → {original}");
@@ -189,7 +201,13 @@ public static class Ue4ssCompatFix
         try
         {
             if (!File.Exists(path)) return null;
-            var lines = File.ReadAllLines(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (stream.Length > 64 * 1024)
+            {
+                stream.Seek(-64 * 1024, SeekOrigin.End);
+            }
+            using var reader = new StreamReader(stream);
+            var lines = reader.ReadToEnd().Split('\n');
             for (var i = lines.Length - 1; i >= 0; i--)
             {
                 if (!string.IsNullOrWhiteSpace(lines[i])) return lines[i].Trim();

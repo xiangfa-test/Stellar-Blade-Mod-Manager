@@ -45,6 +45,8 @@ public sealed class ModItem : ObservableObject
     public string SizeText => FormatSize(Record.SizeBytes);
     public string Subtitle => string.Join("  ·  ", new[] { TypeLabel, Record.CnsSummary, SizeText, VersionText }
         .Where(s => !string.IsNullOrEmpty(s)));
+    public string MetaSubtitle => string.Join("  ·  ", new[] { Record.CnsSummary, SizeText, VersionText }
+        .Where(s => !string.IsNullOrEmpty(s)));
 
     public string ImportedText => string.Format(Localization.T("导入时间 {0}"),
         Record.ImportedAt.LocalDateTime.ToString("yyyy-MM-dd HH:mm"));
@@ -59,6 +61,8 @@ public sealed class ModItem : ObservableObject
             {
                 OnPropertyChanged(nameof(StatusText));
                 OnPropertyChanged(nameof(StatusBrushKey));
+                OnPropertyChanged(nameof(EnabledVisibility));
+                OnPropertyChanged(nameof(DisabledVisibility));
             }
         }
     }
@@ -70,6 +74,8 @@ public sealed class ModItem : ObservableObject
     }
 
     public string StatusText => _enabled ? Localization.T("已启用") : Localization.T("未启用");
+    public Visibility EnabledVisibility => _enabled ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DisabledVisibility => _enabled ? Visibility.Collapsed : Visibility.Visible;
 
     public string StatusBrushKey => _enabled ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush";
 

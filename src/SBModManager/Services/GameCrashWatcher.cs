@@ -27,13 +27,20 @@ public static class GameCrashWatcher
     private static System.Threading.Timer? _timer;
     private static Process? _game;
     private static DateTimeOffset? _startedAt;
-    private static bool _enabled;
+    private static volatile bool _enabled;
 
     /// <summary>1 while a Poll is running; guards against overlapping timer callbacks.</summary>
     private static int _polling;
 
-    /// <summary>Set when the game vanished; late crash evidence is still collected for a while.</summary>
-    private static DateTimeOffset? PendingSince { get; set; }
+    /// <summary>Game launch timestamp used to filter WER/dump/log timestamps.</summary>
+    private static DateTimeOffset? _pendingGameStartedAt;
+
+    /// <summary>Exit timestamp used to bound the 60-second late-evidence observation window.</summary>
+    private static DateTimeOffset? _pendingExitedAt;
+
+    /// <summary>Helper exposed for regression tests: true while still within the 60s post-exit window.</summary>
+    internal static bool IsWithinPendingWindow(DateTimeOffset exitedAt, DateTimeOffset now)
+        => now - exitedAt <= TimeSpan.FromSeconds(60);
 
     public static event Action<CrashReport>? CrashDetected;
 
@@ -65,6 +72,8 @@ public static class GameCrashWatcher
             _game?.Dispose();
             _game = null;
             _startedAt = null;
+            _pendingGameStartedAt = null;
+            _pendingExitedAt = null;
         }
     }
 
@@ -72,9 +81,6 @@ public static class GameCrashWatcher
     {
         if (!_enabled) return;
 
-        // A single poll can outlive the 1 s timer period (WER scan + dump scan + log tail),
-        // which used to let two callbacks run concurrently and race on _game / PendingSince,
-        // reporting the same crash twice. The first caller wins; the overlapping tick bails out.
         if (Interlocked.CompareExchange(ref _polling, 1, 0) != 0) return;
 
         try
@@ -86,10 +92,39 @@ public static class GameCrashWatcher
             {
                 lock (Sync)
                 {
-                    if (_game is null)
+                    if (!_enabled)
                     {
+                        running.Dispose();
+                        return;
+                    }
+
+                    // Upgrade from launcher stub ("SB") to the real shipping executable ("SB-Win64-Shipping"),
+                    // or replace an already-exited handle, so we never read exit code 0 from the stub.
+                    var shouldReplace = _game is null;
+                    if (!shouldReplace && _game is not null)
+                    {
+                        try
+                        {
+                            var samePid = _game.Id == running.Id;
+                            if (!samePid && (_game.HasExited ||
+                                (running.ProcessName.Equals("SB-Win64-Shipping", StringComparison.OrdinalIgnoreCase) &&
+                                 !_game.ProcessName.Equals("SB-Win64-Shipping", StringComparison.OrdinalIgnoreCase))))
+                            {
+                                shouldReplace = true;
+                            }
+                        }
+                        catch
+                        {
+                            shouldReplace = true;
+                        }
+                    }
+
+                    if (shouldReplace)
+                    {
+                        var firstLaunch = _game is null;
+                        _game?.Dispose();
                         _game = running;
-                        _startedAt = DateTimeOffset.Now;
+                        if (firstLaunch) _startedAt = DateTimeOffset.Now;
                         Log.Info("检测到游戏已启动，开始监控: " + running.ProcessName);
                     }
                     else
@@ -113,18 +148,32 @@ public static class GameCrashWatcher
             if (exited is null)
             {
                 // WER reports and dumps can land a few seconds after the process dies.
-                var pending = PendingSince;
-                if (pending is null) return;
-                if (DateTimeOffset.Now - pending.Value > TimeSpan.FromSeconds(60))
+                DateTimeOffset? pendingStarted;
+                DateTimeOffset? pendingExited;
+                lock (Sync)
                 {
-                    PendingSince = null;
+                    pendingStarted = _pendingGameStartedAt;
+                    pendingExited = _pendingExitedAt;
+                }
+                if (pendingStarted is null || pendingExited is null) return;
+                if (!IsWithinPendingWindow(pendingExited.Value, DateTimeOffset.Now))
+                {
+                    lock (Sync)
+                    {
+                        _pendingGameStartedAt = null;
+                        _pendingExitedAt = null;
+                    }
                     return;
                 }
 
-                var late = CrashAnalyzer.Build(pending.Value, null);
+                var late = CrashAnalyzer.Build(pendingStarted.Value, null);
                 if (late is not null)
                 {
-                    PendingSince = null;
+                    lock (Sync)
+                    {
+                        _pendingGameStartedAt = null;
+                        _pendingExitedAt = null;
+                    }
                     Log.Warn($"检测到游戏崩溃（延迟证据）: {late.Summary}");
                     CrashDetected?.Invoke(late);
                 }
@@ -145,20 +194,20 @@ public static class GameCrashWatcher
             var report = CrashAnalyzer.Build(started ?? DateTimeOffset.Now.AddMinutes(-5), exitCode);
             if (report is not null)
             {
-                PendingSince = null;
+                lock (Sync)
+                {
+                    _pendingGameStartedAt = null;
+                    _pendingExitedAt = null;
+                }
                 Log.Warn($"检测到游戏崩溃: {report.Summary}");
                 CrashDetected?.Invoke(report);
             }
             else if (started is not null)
             {
-                // The game ran and exited without evidence yet: keep watching briefly for WER
-                // reports/dumps that Windows writes a few seconds later.
-                var ran = DateTimeOffset.Now - started.Value;
+                var now = DateTimeOffset.Now;
+                var ran = now - started.Value;
                 if (ran < TimeSpan.FromSeconds(30))
                 {
-                    // "Exited in seconds with no WER report and no dump" is the signature of an
-                    // injection failure (UE4SS built for another game version aborts during its
-                    // signature scan and the process just disappears), not of a normal crash.
                     var diagnosis = DescribeSilentExit(ran, exitCode);
                     Log.Warn("疑似启动失败: " + diagnosis);
                     try
@@ -170,7 +219,14 @@ public static class GameCrashWatcher
                         Log.Warn("启动失败通知处理异常: " + ex.Message);
                     }
                 }
-                PendingSince = started;
+                lock (Sync)
+                {
+                    if (_enabled)
+                    {
+                        _pendingGameStartedAt = started;
+                        _pendingExitedAt = now;
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -216,26 +272,7 @@ public static class GameCrashWatcher
 
     /// <summary>Last non-empty line of the UE4SS log, which carries the real reason for an abort.</summary>
     private static string? ReadLastLineOfUe4ssLog()
-    {
-        var gameDir = AppServices.State.GameDir;
-        if (string.IsNullOrWhiteSpace(gameDir)) return null;
-
-        var path = Path.Combine(gameDir, "SB", "Binaries", "Win64", "ue4ss", "UE4SS.log");
-        try
-        {
-            if (!File.Exists(path)) return null;
-            var lines = File.ReadAllLines(path);
-            for (var i = lines.Length - 1; i >= 0; i--)
-            {
-                if (!string.IsNullOrWhiteSpace(lines[i])) return lines[i].Trim();
-            }
-        }
-        catch
-        {
-            // the log may be locked or mid-write; the diagnostic is still useful without it
-        }
-        return null;
-    }
+        => Ue4ssCompatFix.LastLogLine(AppServices.State.GameDir);
 
     private static Process? FindGameProcess()
     {

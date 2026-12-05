@@ -105,6 +105,27 @@ public static class Program
             }
         }
 
+        // If launched from an external nxm:// protocol handler, strip dangerous CLI flags so an
+        // untrusted link cannot hijack --data-dir, --selftest or --self-update into an admin run.
+        if (NxmUrl is not null)
+        {
+            var sanitized = NxmUrl.Trim();
+            if (sanitized.Any(char.IsControl) || sanitized.Any(char.IsWhiteSpace) ||
+                !Services.NxmHandler.TryParse(sanitized, out _))
+            {
+                Trace("rejected malformed --nxm argument");
+                NxmUrl = null;
+            }
+            else
+            {
+                NxmUrl = sanitized;
+            }
+            DataDirOverride = null;
+            SelfTestPath = null;
+            SelfUpdateRequested = false;
+            ScreenshotPath = null;
+        }
+
         // Single instance first: an nxm:// link clicked while the app is open must be
         // forwarded to the running window instead of opening a second one.
         Services.SingleInstance.Acquire(ElevatedChild, args, NxmUrl);
@@ -118,12 +139,12 @@ public static class Program
         if (ScreenshotPath is null && SelfTestPath is null && !NoElevate && !IsElevated() && ShouldElevate())
         {
             Services.SingleInstance.Release();
-            if (RelaunchElevated(args))
+            if (RelaunchElevated(BuildSafeElevatedArgs()))
             {
                 return;
             }
             // Elevation was cancelled: keep running non-elevated and reclaim the instance lock.
-            Services.SingleInstance.Acquire(false, args, null);
+            Services.SingleInstance.Acquire(false, args, NxmUrl);
             if (!Services.SingleInstance.IsFirstInstance)
             {
                 return;
@@ -187,7 +208,31 @@ public static class Program
         }
     }
 
-    private static bool RelaunchElevated(string[] args)
+    /// <summary>
+    /// Forward only known, validated options across the UAC boundary so untrusted external input
+    /// cannot inject extra flags into the elevated process.
+    /// </summary>
+    private static List<string> BuildSafeElevatedArgs()
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(NxmUrl))
+        {
+            list.Add("--nxm");
+            list.Add(NxmUrl);
+            return list;
+        }
+
+        if (!string.IsNullOrWhiteSpace(DataDirOverride)) { list.Add("--data-dir"); list.Add(DataDirOverride); }
+        if (!string.IsNullOrWhiteSpace(PageTag)) { list.Add("--page"); list.Add(PageTag); }
+        if (!string.IsNullOrWhiteSpace(NavTag)) { list.Add("--nav"); list.Add(NavTag); }
+        if (!string.IsNullOrWhiteSpace(CollectionSlug)) { list.Add("--collection"); list.Add(CollectionSlug); }
+        if (!string.IsNullOrWhiteSpace(NexusDetailId)) { list.Add("--nexus-detail"); list.Add(NexusDetailId); }
+        if (SelfUpdateRequested) list.Add("--self-update");
+        if (SelectFirst) list.Add("--select-first");
+        return list;
+    }
+
+    private static bool RelaunchElevated(IEnumerable<string> args)
     {
         try
         {
@@ -210,10 +255,56 @@ public static class Program
         }
     }
 
-    private static string QuoteArgument(string argument)
-        => argument.Contains(' ') || argument.Contains('"')
-            ? "\"" + argument.Replace("\"", "\\\"") + "\""
-            : argument;
+    /// <summary>
+    /// Escape a single argument according to Windows CommandLineToArgvW rules:
+    /// handles empty strings, spaces/tabs, quotes, backslashes before quotes, and trailing backslashes.
+    /// </summary>
+    internal static string QuoteArgument(string argument)
+    {
+        if (argument.Length == 0) return "\"\"";
+        var needsQuotes = false;
+        foreach (var ch in argument)
+        {
+            if (ch is ' ' or '\t' or '\n' or '\v' or '"')
+            {
+                needsQuotes = true;
+                break;
+            }
+        }
+        if (!needsQuotes) return argument;
+
+        var sb = new StringBuilder(argument.Length + 4);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var ch in argument)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
 
     public static void Trace(string message)
     {

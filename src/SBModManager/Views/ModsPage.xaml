@@ -6,10 +6,19 @@
     xmlns:vm="using:SBModManager.ViewModels"
     NavigationCacheMode="Required">
 
+    <Page.KeyboardAccelerators>
+        <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="FocusSearch_Invoked" />
+        <KeyboardAccelerator Key="A" Modifiers="Control" Invoked="SelectAll_Invoked" />
+        <KeyboardAccelerator Key="Escape" Invoked="ExitMultiSelect_Invoked" />
+        <KeyboardAccelerator Key="F5" Invoked="RefreshAccel_Invoked" />
+        <KeyboardAccelerator Key="Delete" Invoked="DeleteAccel_Invoked" />
+    </Page.KeyboardAccelerators>
+
     <Grid
         x:Name="Root"
         Padding="24,8,24,12"
         AllowDrop="True"
+        DragLeave="Root_DragLeave"
         DragOver="Root_DragOver"
         Drop="Root_Drop">
         <Grid.RowDefinitions>
@@ -21,8 +30,8 @@
         </Grid.RowDefinitions>
 
         <!--  Header  -->
-        <StackPanel Grid.Row="0" Margin="0,4,0,10" Spacing="2">
-            <TextBlock Text="模组管理" Style="{StaticResource TitleTextBlockStyle}" />
+        <StackPanel Grid.Row="0" Margin="0,0,0,10" Spacing="2">
+            <TextBlock Margin="0,4,0,2" Text="模组管理" Style="{StaticResource SettingsPageTitleStyle}" />
             <TextBlock
                 x:Name="GamePathText"
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -37,99 +46,201 @@
             IsClosable="True"
             IsOpen="False" />
 
-        <!--  Toolbar  -->
-        <Grid Grid.Row="2" Margin="0,0,0,12" ColumnSpacing="8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
+        <!--  Toolbar: adaptive two-tier layout so controls never clip on narrow windows  -->
+        <StackPanel Grid.Row="2" Margin="0,0,0,10" Spacing="8">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
 
-            <Button
-                x:Name="ImportButton"
-                Grid.Column="0"
-                Click="Import_Click"
-                Style="{StaticResource AccentButtonStyle}">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon FontSize="14" Glyph="&#xE8B5;" />
-                    <TextBlock Text="导入模组" />
+                <ui:WrapPanel Grid.Column="0" HorizontalSpacing="8" VerticalSpacing="8">
+                    <Button
+                        x:Name="ImportButton"
+                        Click="Import_Click"
+                        Style="{StaticResource AccentButtonStyle}">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon FontSize="14" Glyph="&#xE8B5;" />
+                            <TextBlock Text="导入模组" />
+                        </StackPanel>
+                        <Button.Flyout>
+                            <MenuFlyout Placement="Bottom">
+                                <MenuFlyoutItem Click="ImportArchive_Click" Text="导入压缩包 (.zip / .7z / .rar)" />
+                                <MenuFlyoutItem Click="ImportFolder_Click" Text="导入文件夹" />
+                                <MenuFlyoutItem Click="ImportPak_Click" Text="导入 .pak / .ucas / .utoc" />
+                                <MenuFlyoutItem Click="ImportCollection_Click" Text="从 Nexus 合集导入…" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <Button Click="EnableAll_Click" ToolTipService.ToolTip="启用当前列表中的所有未启用模组">
+                        <TextBlock Text="全部启用" />
+                    </Button>
+                    <Button Click="DisableAll_Click" ToolTipService.ToolTip="停用当前列表中的所有已启用模组">
+                        <TextBlock Text="全部停用" />
+                    </Button>
+                    <ToggleButton
+                        x:Name="MultiSelectButton"
+                        Click="MultiSelectButton_Click"
+                        ToolTipService.ToolTip="开启/关闭复选框多选模式">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontSize="13" Glyph="&#xE762;" />
+                            <TextBlock Text="多选" />
+                        </StackPanel>
+                    </ToggleButton>
+                    <Button
+                        x:Name="SelectAllButton"
+                        Click="SelectAllButton_Click"
+                        ToolTipService.ToolTip="全选当前列表中的所有模组 (Ctrl+A)">
+                        <TextBlock Text="全选" />
+                    </Button>
+                    <Button Click="Refresh_Click" ToolTipService.ToolTip="重新扫描模组库和游戏目录 (F5)">
+                        <FontIcon Glyph="&#xE72C;" />
+                    </Button>
+                    <ProgressRing
+                        x:Name="BusyRing"
+                        Width="20"
+                        Height="20"
+                        VerticalAlignment="Center"
+                        IsActive="False" />
+                </ui:WrapPanel>
+
+                <StackPanel
+                    Grid.Column="1"
+                    VerticalAlignment="Top"
+                    Orientation="Horizontal"
+                    Spacing="8">
+                    <Button Click="LaunchGame_Click" ToolTipService.ToolTip="启动《剑星》">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontSize="13" Glyph="&#xE768;" />
+                            <TextBlock Text="启动游戏" />
+                        </StackPanel>
+                    </Button>
+                    <Button Click="More_Click" ToolTipService.ToolTip="更多操作">
+                        <FontIcon Glyph="&#xE712;" />
+                        <Button.Flyout>
+                            <MenuFlyout Placement="Bottom">
+                                <MenuFlyoutItem Click="OpenModsFolder_Click" Text="打开 ~mods 目录" />
+                                <MenuFlyoutItem Click="OpenLibraryFolder_Click" Text="打开模组库" />
+                                <MenuFlyoutItem Click="OpenGameFolder_Click" Text="打开游戏目录" />
+                                <MenuFlyoutItem Click="CheckAllUpdates_Click" Text="检查模组更新" />
+                                <MenuFlyoutItem Click="OpenLoadOrder_Click" Text="打开加载顺序页…" />
+                                <MenuFlyoutItem Click="RenameNexusNames_Click" Text="从 N 网补全模组名称" />
+                                <MenuFlyoutItem Click="FillNexusVersions_Click" Text="从 N 网补全版本号" />
+                                <MenuFlyoutItem Click="ShowConflicts_Click" Text="冲突链分析" />
+                                <MenuFlyoutItem Click="ShowAssetConflicts_Click" Text="资源级冲突分析（实验）" />
+                                <MenuFlyoutItem Click="EditMeta_Click" Text="编辑标签 / 备注…" />
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Click="OpenLogs_Click" Text="打开日志目录" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
                 </StackPanel>
-                <Button.Flyout>
-                    <MenuFlyout Placement="Bottom">
-                        <MenuFlyoutItem Click="ImportArchive_Click" Text="导入压缩包 (.zip / .7z / .rar)" />
-                        <MenuFlyoutItem Click="ImportFolder_Click" Text="导入文件夹" />
-                        <MenuFlyoutItem Click="ImportPak_Click" Text="导入 .pak / .ucas / .utoc" />
-                        <MenuFlyoutItem Click="ImportCollection_Click" Text="从 Nexus 合集导入…" />
-                    </MenuFlyout>
-                </Button.Flyout>
-            </Button>
+            </Grid>
 
-            <Button Grid.Column="1" Click="EnableAll_Click" ToolTipService.ToolTip="启用所有未启用的模组">
-                <TextBlock Text="全部启用" />
-            </Button>
-            <Button Grid.Column="2" Click="DisableAll_Click" ToolTipService.ToolTip="停用所有已启用的模组">
-                <TextBlock Text="全部停用" />
-            </Button>
-            <Button Grid.Column="3" Click="Refresh_Click" ToolTipService.ToolTip="重新扫描模组库和游戏目录">
-                <FontIcon Glyph="&#xE72C;" />
-            </Button>
-
-            <StackPanel
-                Grid.Column="4"
-                HorizontalAlignment="Right"
-                Orientation="Horizontal"
-                Spacing="8">
-                <ComboBox
-                    x:Name="RoleFilter"
-                    Width="120"
-                    PlaceholderText="角色"
-                    SelectionChanged="Filter_Changed" />
-                <ComboBox
-                    x:Name="TypeFilter"
-                    Width="132"
-                    PlaceholderText="服装类型"
-                    SelectionChanged="Filter_Changed" />
+            <ui:WrapPanel HorizontalSpacing="8" VerticalSpacing="8">
                 <AutoSuggestBox
                     x:Name="SearchBox"
-                    Width="190"
-                    PlaceholderText="搜索模组…"
+                    Width="220"
+                    PlaceholderText="搜索模组… (Ctrl+F)"
                     QueryIcon="Find"
                     TextChanged="Search_TextChanged" />
-            </StackPanel>
+                <ComboBox
+                    x:Name="StateFilter"
+                    MinWidth="116"
+                    SelectedIndex="0"
+                    SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="全部状态" Tag="all" />
+                    <ComboBoxItem Content="已启用" Tag="enabled" />
+                    <ComboBoxItem Content="未启用" Tag="disabled" />
+                    <ComboBoxItem Content="有更新" Tag="update" />
+                    <ComboBoxItem Content="有冲突" Tag="conflict" />
+                </ComboBox>
+                <ComboBox
+                    x:Name="ModTypeFilter"
+                    MinWidth="124"
+                    SelectedIndex="0"
+                    SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="全部模组类型" Tag="all" />
+                    <ComboBoxItem Content="PAK 模组" Tag="Pak" />
+                    <ComboBoxItem Content="CNS 外观" Tag="Cns" />
+                    <ComboBoxItem Content="资源模组" Tag="Loose" />
+                    <ComboBoxItem Content="UE4SS 脚本" Tag="Ue4ss" />
+                    <ComboBoxItem Content="UE4SS 运行库" Tag="Ue4ssRuntime" />
+                    <ComboBoxItem Content="逻辑模组" Tag="LogicMod" />
+                    <ComboBoxItem Content="主页视频" Tag="Video" />
+                    <ComboBoxItem Content="游戏根目录" Tag="GameRoot" />
+                    <ComboBoxItem Content="INI 配置" Tag="IniTweak" />
+                </ComboBox>
+                <ComboBox
+                    x:Name="SortBox"
+                    MinWidth="130"
+                    SelectedIndex="0"
+                    SelectionChanged="Filter_Changed">
+                    <ComboBoxItem Content="按导入时间" Tag="imported" />
+                    <ComboBoxItem Content="按名称 A-Z" Tag="name" />
+                    <ComboBoxItem Content="按体积从大到小" Tag="size" />
+                    <ComboBoxItem Content="按加载顺序" Tag="priority" />
+                </ComboBox>
+                <ComboBox
+                    x:Name="RoleFilter"
+                    MinWidth="116"
+                    PlaceholderText="角色"
+                    SelectionChanged="Filter_Changed"
+                    Visibility="Collapsed" />
+                <ComboBox
+                    x:Name="TypeFilter"
+                    MinWidth="124"
+                    PlaceholderText="服装类型"
+                    SelectionChanged="Filter_Changed"
+                    Visibility="Collapsed" />
+                <Button
+                    x:Name="ClearFilterButton"
+                    Click="ClearFilter_Click"
+                    Content="重置筛选"
+                    Visibility="Collapsed" />
+            </ui:WrapPanel>
 
-            <ProgressRing
-                x:Name="BusyRing"
-                Grid.Column="5"
-                Width="20"
-                Height="20"
-                IsActive="False" />
-
-            <Button Grid.Column="6" Click="LaunchGame_Click" Content="启动游戏" ToolTipService.ToolTip="启动《剑星》" />
-            <Button Grid.Column="7" Click="More_Click" ToolTipService.ToolTip="更多操作">
-                <FontIcon Glyph="&#xE712;" />
-                <Button.Flyout>
-                    <MenuFlyout Placement="Bottom">
-                        <MenuFlyoutItem Click="OpenModsFolder_Click" Text="打开 ~mods 目录" />
-                        <MenuFlyoutItem Click="OpenLibraryFolder_Click" Text="打开模组库" />
-                        <MenuFlyoutItem Click="OpenGameFolder_Click" Text="打开游戏目录" />
-                        <MenuFlyoutItem Click="CheckAllUpdates_Click" Text="检查模组更新" />
-                        <MenuFlyoutItem Click="OpenLoadOrder_Click" Text="打开加载顺序页…" />
-                        <MenuFlyoutItem Click="RenameNexusNames_Click" Text="从 N 网补全模组名称" />
-                        <MenuFlyoutItem Click="FillNexusVersions_Click" Text="从 N 网补全版本号" />
-                        <MenuFlyoutItem Click="ShowConflicts_Click" Text="冲突链分析" />
-                        <MenuFlyoutItem Click="ShowAssetConflicts_Click" Text="资源级冲突分析（实验）" />
-                        <MenuFlyoutItem Click="EditMeta_Click" Text="编辑标签 / 备注…" />
-                        <MenuFlyoutSeparator />
-                        <MenuFlyoutItem Click="OpenLogs_Click" Text="打开日志目录" />
-                    </MenuFlyout>
-                </Button.Flyout>
-            </Button>
-        </Grid>
+            <!--  Contextual batch action bar shown in multi-select mode  -->
+            <Border
+                x:Name="BatchActionBar"
+                Padding="12,8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Visibility="Collapsed">
+                <ui:WrapPanel HorizontalSpacing="8" VerticalSpacing="8">
+                    <TextBlock
+                        x:Name="BatchSelectionText"
+                        Margin="0,0,6,0"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource BodyStrongTextBlockStyle}" />
+                    <Button Click="BatchSelectAll_Click" Content="全选" />
+                    <Button Click="BatchInvert_Click" Content="反选" />
+                    <Button Click="BatchClear_Click" Content="取消全选" />
+                    <Button
+                        x:Name="BatchEnableButton"
+                        Click="BatchEnable_Click"
+                        Content="启用所选"
+                        Style="{StaticResource AccentButtonStyle}" />
+                    <Button
+                        x:Name="BatchDisableButton"
+                        Click="BatchDisable_Click"
+                        Content="停用所选" />
+                    <Button
+                        x:Name="BatchTagButton"
+                        Click="BatchTag_Click"
+                        Content="批量标签…" />
+                    <Button
+                        x:Name="BatchDeleteButton"
+                        Click="BatchDelete_Click"
+                        Content="删除所选"
+                        Style="{StaticResource DangerButtonStyle}" />
+                    <Button Click="ExitMultiSelect_Click" Content="退出多选" />
+                </ui:WrapPanel>
+            </Border>
+        </StackPanel>
 
         <!--  Lists  -->
         <Grid Grid.Row="3">
@@ -157,77 +268,166 @@
                     <ColumnDefinition x:Name="DetailColumn" Width="300" />
                 </Grid.ColumnDefinitions>
 
-                <ListView
-                    x:Name="ModList"
-                    Grid.Column="0"
-                    HorizontalAlignment="Stretch"
-                    ContainerContentChanging="ModList_ContainerContentChanging"
-                    ItemsSource="{x:Bind Mods}"
-                    RightTapped="ModList_RightTapped"
-                    SelectionChanged="ModList_SelectionChanged"
-                    SelectionMode="Single">
-                    <ListView.ItemContainerStyle>
-                        <Style TargetType="ListViewItem">
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                        </Style>
-                    </ListView.ItemContainerStyle>
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="vm:ModItem">
-                            <Grid Padding="4,6" ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0">
+                    <ListView
+                        x:Name="ModList"
+                        HorizontalAlignment="Stretch"
+                        ContainerContentChanging="ModList_ContainerContentChanging"
+                        ItemsSource="{x:Bind Mods}"
+                        RightTapped="ModList_RightTapped"
+                        SelectionChanged="ModList_SelectionChanged"
+                        SelectionMode="Single">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ModItem">
+                                <Grid Padding="4,7" ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
 
-                                <ToggleSwitch
-                                    Grid.Column="0"
-                                    MinWidth="0"
-                                    IsOn="{x:Bind Enabled, Mode=OneWay}"
-                                    OffContent=""
-                                    OnContent=""
-                                    Toggled="ModToggle_Toggled" />
+                                    <ToggleSwitch
+                                        Grid.Column="0"
+                                        MinWidth="0"
+                                        IsOn="{x:Bind Enabled, Mode=OneWay}"
+                                        OffContent=""
+                                        OnContent=""
+                                        Toggled="ModToggle_Toggled" />
 
-                                <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                                    <TextBlock
-                                        Style="{StaticResource BodyStrongTextBlockStyle}"
-                                        MaxLines="2"
-                                        Text="{x:Bind Name}"
-                                        TextTrimming="CharacterEllipsis"
-                                        TextWrapping="Wrap" />
-                                    <TextBlock
-                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                        Style="{StaticResource CaptionTextBlockStyle}"
-                                        Text="{x:Bind Subtitle}"
-                                        TextTrimming="CharacterEllipsis" />
-                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock
+                                                Style="{StaticResource BodyStrongTextBlockStyle}"
+                                                MaxLines="2"
+                                                Text="{x:Bind Name}"
+                                                TextTrimming="CharacterEllipsis"
+                                                TextWrapping="Wrap" />
+                                            <Border Style="{StaticResource CompactPillBorderStyle}">
+                                                <TextBlock
+                                                    FontSize="11"
+                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                    Text="{x:Bind TypeLabel}" />
+                                            </Border>
+                                        </StackPanel>
                                         <TextBlock
-                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind TagsText}" />
-                                        <TextBlock
-                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
-                                            Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind UpdateText}"
-                                            Visibility="{x:Bind UpdateVisibility}" />
-                                        <TextBlock
-                                            Foreground="{ThemeResource SystemFillColorCriticalBrush}"
-                                            Style="{StaticResource CaptionTextBlockStyle}"
-                                            Text="{x:Bind ConflictText}"
-                                            Visibility="{x:Bind ConflictVisibility}" />
+                                            Text="{x:Bind MetaSubtitle}"
+                                            TextTrimming="CharacterEllipsis" />
+                                        <StackPanel Orientation="Horizontal" Spacing="10">
+                                            <TextBlock
+                                                Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="{x:Bind TagsText}" />
+                                            <TextBlock
+                                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="{x:Bind UpdateText}"
+                                                Visibility="{x:Bind UpdateVisibility}" />
+                                            <TextBlock
+                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="{x:Bind ConflictText}"
+                                                Visibility="{x:Bind ConflictVisibility}" />
+                                        </StackPanel>
                                     </StackPanel>
-                                </StackPanel>
 
-                                <TextBlock
-                                    Grid.Column="2"
-                                    VerticalAlignment="Center"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    Text="{x:Bind StatusText}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
+                                    <StackPanel
+                                        Grid.Column="2"
+                                        VerticalAlignment="Center"
+                                        Orientation="Horizontal"
+                                        Spacing="6">
+                                        <Ellipse
+                                            Width="7"
+                                            Height="7"
+                                            Fill="{ThemeResource SystemFillColorSuccessBrush}"
+                                            Visibility="{x:Bind EnabledVisibility, Mode=OneWay}" />
+                                        <Ellipse
+                                            Width="7"
+                                            Height="7"
+                                            Fill="{ThemeResource TextFillColorDisabledBrush}"
+                                            Visibility="{x:Bind DisabledVisibility, Mode=OneWay}" />
+                                        <TextBlock
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            Text="{x:Bind StatusText, Mode=OneWay}" />
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <!--  Empty library state  -->
+                    <Border
+                        x:Name="EmptyLibraryPanel"
+                        Padding="28"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Visibility="Collapsed">
+                        <StackPanel MaxWidth="360" HorizontalAlignment="Center" Spacing="10">
+                            <FontIcon
+                                HorizontalAlignment="Center"
+                                FontSize="36"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Glyph="&#xE8B5;" />
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                Style="{StaticResource SubtitleTextBlockStyle}"
+                                Text="还没有导入任何模组" />
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="把 .zip / .7z / .rar 压缩包、.pak 或模组文件夹直接拖放到窗口中，或者点击下方按钮导入。"
+                                TextAlignment="Center"
+                                TextWrapping="Wrap" />
+                            <Button
+                                Margin="0,4,0,0"
+                                HorizontalAlignment="Center"
+                                Click="ImportArchive_Click"
+                                Content="选择模组压缩包…"
+                                Style="{StaticResource AccentButtonStyle}" />
+                        </StackPanel>
+                    </Border>
+
+                    <!--  Empty filter result state  -->
+                    <Border
+                        x:Name="EmptyFilterPanel"
+                        Padding="24"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Visibility="Collapsed">
+                        <StackPanel MaxWidth="320" HorizontalAlignment="Center" Spacing="8">
+                            <FontIcon
+                                HorizontalAlignment="Center"
+                                FontSize="28"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Glyph="&#xE721;" />
+                            <TextBlock
+                                HorizontalAlignment="Center"
+                                Style="{StaticResource BodyStrongTextBlockStyle}"
+                                Text="没有符合当前筛选条件的模组" />
+                            <Button
+                                Margin="0,4,0,0"
+                                HorizontalAlignment="Center"
+                                Click="ClearFilter_Click"
+                                Content="重置筛选" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
 
                 <!--  Drag handle between the list and the details pane  -->
                 <Border
@@ -403,7 +603,10 @@
                                     Orientation="Horizontal"
                                     Spacing="8">
                                     <Button Click="OpenModDir_Click" Content="打开模组目录" />
-                                    <Button Click="DeleteMod_Click" Content="删除模组" />
+                                    <Button
+                                        Click="DeleteMod_Click"
+                                        Content="删除模组"
+                                        Style="{StaticResource DangerButtonStyle}" />
                                 </StackPanel>
                             </StackPanel>
                         </ScrollViewer>
@@ -429,40 +632,77 @@
                         Text="这些文件通常由 Vortex / 手动安装产生，可以在这里检查或删除。"
                         TextWrapping="Wrap" />
                 </StackPanel>
-                <ListView
-                    x:Name="ExternalList"
-                    Grid.Row="1"
-                    HorizontalAlignment="Stretch"
-                    ContainerContentChanging="ExternalList_ContainerContentChanging"
-                    ItemsSource="{x:Bind Externals}"
-                    RightTapped="ExternalList_RightTapped"
-                    SelectionMode="Single">
-                    <ListView.ItemContainerStyle>
-                        <Style TargetType="ListViewItem">
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                        </Style>
-                    </ListView.ItemContainerStyle>
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="vm:ExternalItem">
-                            <Grid Padding="4,6" ColumnSpacing="12">
-                                <StackPanel Spacing="1">
-                                    <TextBlock
-                                        Style="{StaticResource BodyStrongTextBlockStyle}"
-                                        MaxLines="2"
-                                        Text="{x:Bind Name}"
-                                        TextTrimming="CharacterEllipsis"
-                                        TextWrapping="Wrap" />
-                                    <TextBlock
-                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                        Style="{StaticResource CaptionTextBlockStyle}"
-                                        Text="{x:Bind Subtitle}" />
-                                </StackPanel>
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
+                <Grid Grid.Row="1">
+                    <ListView
+                        x:Name="ExternalList"
+                        HorizontalAlignment="Stretch"
+                        ContainerContentChanging="ExternalList_ContainerContentChanging"
+                        ItemsSource="{x:Bind Externals}"
+                        RightTapped="ExternalList_RightTapped"
+                        SelectionMode="Single">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ExternalItem">
+                                <Grid Padding="4,6" ColumnSpacing="12">
+                                    <StackPanel Spacing="1">
+                                        <TextBlock
+                                            Style="{StaticResource BodyStrongTextBlockStyle}"
+                                            MaxLines="2"
+                                            Text="{x:Bind Name}"
+                                            TextTrimming="CharacterEllipsis"
+                                            TextWrapping="Wrap" />
+                                        <TextBlock
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            Text="{x:Bind Subtitle}" />
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                    <TextBlock
+                        x:Name="ExternalEmptyPanel"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Text="未检测到不由本工具管理的外部文件。"
+                        Visibility="Collapsed" />
+                </Grid>
             </Grid>
         </Grid>
+
+        <!--  Drag-and-drop visual overlay  -->
+        <Border
+            x:Name="DropOverlay"
+            Grid.RowSpan="5"
+            Background="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"
+            BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+            BorderThickness="2"
+            CornerRadius="12"
+            IsHitTestVisible="False"
+            Opacity="0.92"
+            Visibility="Collapsed">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10">
+                <FontIcon
+                    HorizontalAlignment="Center"
+                    FontSize="42"
+                    Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                    Glyph="&#xE898;" />
+                <TextBlock
+                    HorizontalAlignment="Center"
+                    Style="{StaticResource SubtitleTextBlockStyle}"
+                    Text="松开鼠标以导入模组" />
+                <TextBlock
+                    HorizontalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    Text="支持 .zip / .7z / .rar 压缩包、.pak 文件或整个模组文件夹" />
+            </StackPanel>
+        </Border>
 
         <!--  Status bar  -->
         <Grid Grid.Row="4" Margin="0,10,0,0" ColumnSpacing="12">

@@ -45,20 +45,25 @@ public static class CnsAnalyzer
         foreach (var rel in jsonFiles)
         {
             CollectFromText(rel, characters);
-            var path = Path.Combine(record.ModDir, rel);
-            if (!File.Exists(path))
+            if (!PathGuard.TryCombineUnderRoot(record.ModDir, rel, out var path) || !File.Exists(path))
             {
-                Log.Warn("CNS json 不存在: " + path);
+                Log.Warn("CNS json 不存在或路径无效: " + rel);
                 continue;
             }
 
             try
             {
+                if (new FileInfo(path).Length > 10 * 1024 * 1024)
+                {
+                    Log.Warn("CNS json 体积超过 10 MB，已跳过: " + path);
+                    continue;
+                }
                 using var doc = JsonDocument.Parse(File.ReadAllText(path), JsonOptions);
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var item in doc.RootElement.EnumerateArray())
                     {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
                         ParseOutfit(item, fits, types, requirements, characters);
                     }
                 }
@@ -162,9 +167,9 @@ public static class CnsAnalyzer
             : "";
 
     /// <summary>One-time pass for mods imported before CNS metadata existed.</summary>
-    public static int MigrateMetadata()
+    public static int MigrateMetadata(IAppState? stateOverride = null)
     {
-        var state = State;
+        var state = stateOverride ?? State;
         var updated = 0;
         foreach (var record in state.Library)
         {

@@ -1,3 +1,4 @@
+using System.Xml;
 using System.Xml.Linq;
 
 namespace SBModManager.Services;
@@ -72,19 +73,52 @@ public sealed class FomodConfig
 /// </summary>
 public static class FomodInstaller
 {
-    public static bool IsFomod(string directory)
+    /// <summary>
+    /// Locate the effective FOMOD root directory: either <paramref name="directory"/> itself or a
+    /// single wrapper subfolder when the archive packed everything under one top folder.
+    /// </summary>
+    public static string? FindRoot(string directory)
+    {
+        if (HasModuleConfig(directory)) return directory;
+        try
+        {
+            var entries = Directory.EnumerateFileSystemEntries(directory).ToList();
+            if (entries.Count == 1 && Directory.Exists(entries[0]) && HasModuleConfig(entries[0]))
+            {
+                return entries[0];
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+        return null;
+    }
+
+    private static bool HasModuleConfig(string directory)
         => File.Exists(Path.Combine(directory, "fomod", "ModuleConfig.xml")) ||
            File.Exists(Path.Combine(directory, "FOMOD", "ModuleConfig.xml"));
+
+    public static bool IsFomod(string directory) => FindRoot(directory) is not null;
 
     public static FomodConfig? Load(string directory)
     {
         try
         {
-            var path = Path.Combine(directory, "fomod", "ModuleConfig.xml");
-            if (!File.Exists(path)) path = Path.Combine(directory, "FOMOD", "ModuleConfig.xml");
+            var fomodRoot = FindRoot(directory);
+            if (fomodRoot is null) return null;
+            var path = Path.Combine(fomodRoot, "fomod", "ModuleConfig.xml");
+            if (!File.Exists(path)) path = Path.Combine(fomodRoot, "FOMOD", "ModuleConfig.xml");
             if (!File.Exists(path)) return null;
 
-            var doc = XDocument.Load(path);
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = 10 * 1024 * 1024,
+            };
+            using var reader = XmlReader.Create(path, settings);
+            var doc = XDocument.Load(reader);
             var root = doc.Root;
             if (root is null) return null;
 
@@ -165,13 +199,19 @@ public static class FomodInstaller
             });
         }
 
+        var typeDescriptor = pluginNode.Descendants().FirstOrDefault(e => Local(e) == "typeDescriptor");
+        var typeName = "";
+        if (typeDescriptor is not null)
+        {
+            var typeElement = typeDescriptor.Descendants().FirstOrDefault(e => Local(e) == "type");
+            typeName = typeElement is not null ? Attr(typeElement, "name") : Attr(typeDescriptor, "name");
+        }
+
         return new FomodPlugin
         {
             Name = Attr(pluginNode, "name"),
             Description = pluginNode.Descendants().FirstOrDefault(e => Local(e) == "description")?.Value.Trim() ?? "",
-            Type = pluginNode.Descendants().FirstOrDefault(e => Local(e) == "typeDescriptor") is { } type
-                ? Attr(type, "name")
-                : "",
+            Type = typeName,
             Entries = ParseEntries(pluginNode),
             Flags = flags,
         };
@@ -229,7 +269,7 @@ public static class FomodInstaller
             Kind = kind,
             Name = kind == "file" ? Attr(node, "file") : Attr(node, "flag"),
             Value = kind == "game" ? Attr(node, "version") : Attr(node, "value"),
-            Negate = Attr(node, "value").Equals("Off", StringComparison.OrdinalIgnoreCase),
+            Negate = false,
         };
     }
 
@@ -237,6 +277,7 @@ public static class FomodInstaller
     public static int Apply(string sourceRoot, string staging, IEnumerable<FomodPlugin> selected,
         FomodConfig? config = null)
     {
+        var effectiveSourceRoot = FindRoot(sourceRoot) ?? sourceRoot;
         var chosen = selected.ToList();
         var copied = 0;
 
@@ -244,7 +285,7 @@ public static class FomodInstaller
         {
             foreach (var entry in config.Required)
             {
-                copied += CopyEntry(sourceRoot, staging, entry);
+                copied += CopyEntry(effectiveSourceRoot, staging, entry);
             }
         }
 
@@ -252,7 +293,7 @@ public static class FomodInstaller
         {
             foreach (var entry in plugin.Entries)
             {
-                copied += CopyEntry(sourceRoot, staging, entry);
+                copied += CopyEntry(effectiveSourceRoot, staging, entry);
             }
         }
 
@@ -265,10 +306,10 @@ public static class FomodInstaller
 
             foreach (var pattern in config.Conditional)
             {
-                if (!Matches(pattern.Dependencies, flags, sourceRoot, staging)) continue;
+                if (!Matches(pattern.Dependencies, flags, effectiveSourceRoot, staging)) continue;
                 foreach (var entry in pattern.Entries)
                 {
-                    copied += CopyEntry(sourceRoot, staging, entry);
+                    copied += CopyEntry(effectiveSourceRoot, staging, entry);
                 }
             }
         }
@@ -283,12 +324,10 @@ public static class FomodInstaller
         {
             var ok = dependency.Kind switch
             {
-                "file" => File.Exists(Path.Combine(staging, dependency.Name.Replace('/', '\\'))) ||
-                          File.Exists(Path.Combine(sourceRoot, dependency.Name.Replace('/', '\\'))),
+                "file" => (PathGuard.TryCombineUnderRoot(staging, dependency.Name, out var inStage) && File.Exists(inStage)) ||
+                          (PathGuard.TryCombineUnderRoot(sourceRoot, dependency.Name, out var inSource) && File.Exists(inSource)),
                 "game" => true, // game version checks are not meaningful for Stellar Blade FOMODs
-                _ => flags.TryGetValue(dependency.Name, out var value) &&
-                     (string.IsNullOrWhiteSpace(dependency.Value) ||
-                      string.Equals(value, dependency.Value, StringComparison.OrdinalIgnoreCase)),
+                _ => MatchFlag(flags, dependency.Name, dependency.Value),
             };
 
             if (dependency.Negate) ok = !ok;
@@ -297,20 +336,33 @@ public static class FomodInstaller
         return true;
     }
 
+    private static bool MatchFlag(IReadOnlyDictionary<string, string> flags, string name, string expected)
+    {
+        if (flags.TryGetValue(name, out var value))
+        {
+            return string.IsNullOrWhiteSpace(expected) ||
+                   string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
+        }
+        // Unset flags satisfy explicit Off / empty checks.
+        return string.Equals(expected, "Off", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static int CopyEntry(string sourceRoot, string staging, FomodFileEntry entry)
     {
         if (string.IsNullOrWhiteSpace(entry.Source)) return 0;
 
-        var source = Path.Combine(sourceRoot, entry.Source.Replace('/', '\\'));
+        var source = PathGuard.CombineUnderRoot(sourceRoot, entry.Source, "FOMOD source");
         if (entry.IsFolder)
         {
             if (!Directory.Exists(source)) return 0;
+            var folderTargetRoot = StagingFolderRoot(staging, entry.Destination);
             var copied = 0;
             foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
             {
                 var rel = Path.GetRelativePath(source, file);
-                var destination = Path.Combine(staging, rel);
+                var destination = PathGuard.CombineUnderRoot(folderTargetRoot, rel, "FOMOD folder entry");
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                FileSafe.ClearReadOnly(destination);
                 File.Copy(file, destination, overwrite: true);
                 copied++;
             }
@@ -320,28 +372,68 @@ public static class FomodInstaller
         if (!File.Exists(source)) return 0;
         var target = StagingPath(staging, entry, source);
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        FileSafe.ClearReadOnly(target);
         File.Copy(source, target, overwrite: true);
         return 1;
     }
 
-    private static string StagingPath(string staging, FomodFileEntry entry, string sourceFile)
+    private static void EnsureDestinationSafe(string rawDestination, string context)
     {
-        var destination = entry.Destination.Replace('/', '\\').Trim('\\');
+        if (string.IsNullOrWhiteSpace(rawDestination)) return;
+        var trimmed = rawDestination.Replace('/', '\\').Trim();
+        if (trimmed is "." or "\\" || trimmed.Equals("data", StringComparison.OrdinalIgnoreCase)) return;
+        if (Path.IsPathRooted(trimmed) || trimmed.Contains(':') ||
+            trimmed.Split('\\', StringSplitOptions.RemoveEmptyEntries).Any(p => p == ".."))
+        {
+            throw new InvalidOperationException($"拒绝越界路径（{context}）: {rawDestination}");
+        }
+    }
+
+    private static string StagingFolderRoot(string staging, string rawDestination)
+    {
+        EnsureDestinationSafe(rawDestination, "FOMOD folder destination");
+        var destination = rawDestination.Replace('/', '\\').Trim().Trim('\\');
         if (string.IsNullOrWhiteSpace(destination) ||
             destination.Equals("data", StringComparison.OrdinalIgnoreCase) ||
             destination.Equals(".", StringComparison.Ordinal))
         {
-            return Path.Combine(staging, Path.GetFileName(sourceFile));
+            return staging;
         }
 
         if (destination.StartsWith("SB", StringComparison.OrdinalIgnoreCase) ||
             destination.StartsWith("Content", StringComparison.OrdinalIgnoreCase) ||
             destination.StartsWith("Binaries", StringComparison.OrdinalIgnoreCase))
         {
-            return Path.Combine(staging, destination, Path.GetFileName(sourceFile));
+            return PathGuard.CombineUnderRoot(staging, destination, "FOMOD folder destination");
         }
 
-        return Path.Combine(staging, Path.GetFileName(sourceFile));
+        return staging;
+    }
+
+    private static string StagingPath(string staging, FomodFileEntry entry, string sourceFile)
+    {
+        EnsureDestinationSafe(entry.Destination, "FOMOD file destination");
+        var fileName = Path.GetFileName(sourceFile);
+        var destination = entry.Destination.Replace('/', '\\').Trim().Trim('\\');
+        if (string.IsNullOrWhiteSpace(destination) ||
+            destination.Equals("data", StringComparison.OrdinalIgnoreCase) ||
+            destination.Equals(".", StringComparison.Ordinal))
+        {
+            return PathGuard.CombineUnderRoot(staging, fileName, "FOMOD destination");
+        }
+
+        if (destination.StartsWith("SB", StringComparison.OrdinalIgnoreCase) ||
+            destination.StartsWith("Content", StringComparison.OrdinalIgnoreCase) ||
+            destination.StartsWith("Binaries", StringComparison.OrdinalIgnoreCase))
+        {
+            // Standard FOMOD <file destination="..."> often already includes the target filename.
+            var destLooksLikeFile = Path.HasExtension(destination) ||
+                                    destination.EndsWith("\\" + fileName, StringComparison.OrdinalIgnoreCase);
+            var combinedRel = destLooksLikeFile ? destination : Path.Combine(destination, fileName);
+            return PathGuard.CombineUnderRoot(staging, combinedRel, "FOMOD file destination");
+        }
+
+        return PathGuard.CombineUnderRoot(staging, fileName, "FOMOD destination");
     }
 
     private static string Local(XElement element) => element.Name.LocalName;

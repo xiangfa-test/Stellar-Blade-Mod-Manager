@@ -1,15 +1,16 @@
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 
 namespace SBModManager.Services;
 
 /// <summary>
 /// Free machine translation via MyMemory (no API key, rate limited). Text is split into
-/// sentence-sized chunks because the endpoint rejects long queries.
+/// UTF-8 byte-bounded chunks because the endpoint enforces a 500-byte limit.
 /// </summary>
 public static class TranslationService
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static HttpClient Http => HttpClients.General;
 
     /// <summary>Flatten Markdown to readable plain text before machine translation.</summary>
     public static string StripMarkdown(string markdown)
@@ -95,7 +96,18 @@ public static class TranslationService
 
             var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("responseStatus", out var status))
+            {
+                var ok = (status.ValueKind == JsonValueKind.Number && status.TryGetInt32(out var code) && code == 200) ||
+                         (status.ValueKind == JsonValueKind.String && status.GetString() == "200");
+                if (!ok) return null;
+            }
+            if (doc.RootElement.TryGetProperty("quotaFinished", out var qf) && qf.ValueKind == JsonValueKind.True)
+            {
+                return null;
+            }
             if (!doc.RootElement.TryGetProperty("responseData", out var data) ||
+                data.ValueKind != JsonValueKind.Object ||
                 !data.TryGetProperty("translatedText", out var translated) ||
                 translated.ValueKind != JsonValueKind.String)
             {
@@ -103,51 +115,79 @@ public static class TranslationService
             }
 
             var value = translated.GetString() ?? "";
-            if (value.Contains("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase)) return null;
+            if (value.Contains("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase) ||
+                value.Contains("QUERY LENGTH LIMIT EXCEEDED", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
             return value;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("翻译失败: " + ex.Message);
             return null;
         }
     }
 
-    private static List<string> Split(string text)
+    internal static List<string> Split(string text)
     {
-        const int max = 450;
+        const int maxBytes = 450;
         var chunks = new List<string>();
-        var current = new System.Text.StringBuilder();
+        var current = new StringBuilder();
+        var currentBytes = 0;
 
-        foreach (var sentence in text.Split('\n'))
+        foreach (var sentence in text.Replace("\r\n", "\n").Split('\n'))
         {
-            if (sentence.Length > max)
+            var lineBytes = Encoding.UTF8.GetByteCount(sentence) + 1;
+            if (lineBytes > maxBytes)
             {
-                foreach (var part in Enumerate(sentence, max))
+                // Flush buffered short lines BEFORE splitting this long line so paragraph order is preserved.
+                if (current.Length > 0)
+                {
+                    chunks.Add(current.ToString());
+                    current.Clear();
+                    currentBytes = 0;
+                }
+                foreach (var part in SplitByUtf8Bytes(sentence, maxBytes))
                 {
                     chunks.Add(part);
                 }
                 continue;
             }
 
-            if (current.Length + sentence.Length + 1 > max && current.Length > 0)
+            if (currentBytes + lineBytes > maxBytes && current.Length > 0)
             {
                 chunks.Add(current.ToString());
                 current.Clear();
+                currentBytes = 0;
             }
 
-            current.AppendLine(sentence);
+            current.Append(sentence).Append('\n');
+            currentBytes += lineBytes;
         }
 
         if (current.Length > 0) chunks.Add(current.ToString());
         return chunks.Where(c => !string.IsNullOrWhiteSpace(c)).ToList();
     }
 
-    private static IEnumerable<string> Enumerate(string text, int max)
+    private static IEnumerable<string> SplitByUtf8Bytes(string text, int maxBytes)
     {
-        for (var i = 0; i < text.Length; i += max)
+        var sb = new StringBuilder();
+        var bytes = 0;
+        for (var i = 0; i < text.Length; i++)
         {
-            yield return text.Substring(i, Math.Min(max, text.Length - i));
+            var step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            var charBytes = Encoding.UTF8.GetByteCount(text.AsSpan(i, step));
+            if (bytes + charBytes > maxBytes && sb.Length > 0)
+            {
+                yield return sb.ToString();
+                sb.Clear();
+                bytes = 0;
+            }
+            sb.Append(text, i, step);
+            bytes += charBytes;
+            if (step == 2) i++;
         }
+        if (sb.Length > 0) yield return sb.ToString();
     }
 }

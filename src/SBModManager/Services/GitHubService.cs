@@ -23,23 +23,6 @@ public sealed class GitHubAsset
 /// <summary>Minimal GitHub Releases client used for the UE4SS installer.</summary>
 public static class GitHubService
 {
-    private static readonly HttpClient Http = CreateClient(allowRedirect: true);
-    private static readonly HttpClient NoRedirectHttp = CreateClient(allowRedirect: false);
-
-    private static HttpClient CreateClient(bool allowRedirect)
-    {
-        var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = allowRedirect,
-            AutomaticDecompression = DecompressionMethods.All,
-        };
-        var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SBModManager/1.5 (+https://github.com/xiangfa-test/Stellar-Blade-Mod-Manager)");
-        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-        return client;
-    }
-
     /// <summary>
     /// Resolve the latest release without the GitHub REST API (anonymous API is limited to
     /// 60 requests/hour and returns 403 when exhausted). Uses the releases/latest redirect
@@ -56,7 +39,7 @@ public static class GitHubService
             }
             Log.Warn("GitHub 页面解析未得到资源，回退 API: " + repository);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("GitHub 页面解析失败，回退 API: " + ex.Message);
         }
@@ -67,7 +50,7 @@ public static class GitHubService
     private static async Task<GitHubReleaseInfo> GetLatestReleaseFromHtmlAsync(string repository, CancellationToken ct)
     {
         var latestUrl = $"https://github.com/{repository}/releases/latest";
-        using var latestResponse = await NoRedirectHttp.GetAsync(latestUrl, ct).ConfigureAwait(false);
+        using var latestResponse = await HttpClients.NoRedirect.GetAsync(latestUrl, ct).ConfigureAwait(false);
 
         string? tag = null;
         if (latestResponse.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
@@ -88,13 +71,15 @@ public static class GitHubService
         }
 
         var expandedUrl = $"https://github.com/{repository}/releases/expanded_assets/{Uri.EscapeDataString(tag)}";
-        var html = await Http.GetStringAsync(expandedUrl, ct).ConfigureAwait(false);
+        var html = await HttpClients.General.GetStringAsync(expandedUrl, ct).ConfigureAwait(false);
 
+        var expectedPrefix = $"/{repository.Trim('/')}/releases/download/";
         var assets = new List<GitHubAsset>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match match in Regex.Matches(html, "href=\"(?<path>/[^\"]+/releases/download/[^\"]+)\""))
         {
             var path = match.Groups["path"].Value;
+            if (!path.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)) continue;
             var fileName = Uri.UnescapeDataString(path.Split('/').Last());
             if (string.IsNullOrWhiteSpace(fileName) || !seen.Add(fileName)) continue;
 
@@ -118,7 +103,9 @@ public static class GitHubService
     private static async Task<GitHubReleaseInfo> GetLatestReleaseFromApiAsync(string repository, CancellationToken ct)
     {
         var url = $"https://api.github.com/repos/{repository}/releases/latest";
-        using var response = await Http.GetAsync(url, ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        using var response = await HttpClients.General.SendAsync(request, ct).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {

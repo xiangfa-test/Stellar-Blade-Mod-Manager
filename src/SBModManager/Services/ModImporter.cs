@@ -233,39 +233,55 @@ public static class ModImporter
 
             var dest = AppPaths.ModDir(record.Id);
             Directory.CreateDirectory(dest);
-            foreach (var (sourceRel, recordRel) in pairs)
+            try
             {
-                var from = Path.Combine(srcDir, commonRoot is null ? sourceRel : Path.Combine(commonRoot, sourceRel));
-                var to = Path.Combine(dest, recordRel);
-                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                if (move)
+                foreach (var (sourceRel, recordRel) in pairs)
                 {
-                    File.Move(from, to, overwrite: true);
+                    var from = Path.Combine(srcDir, commonRoot is null ? sourceRel : Path.Combine(commonRoot, sourceRel));
+                    var to = PathGuard.CombineUnderRoot(dest, recordRel, "ModImporter destination");
+                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                    FileSafe.ClearReadOnly(to);
+                    if (move)
+                    {
+                        File.Move(from, to, overwrite: true);
+                    }
+                    else
+                    {
+                        File.Copy(from, to, overwrite: true);
+                    }
                 }
-                else
+
+                if (type == ModType.Ue4ss)
                 {
-                    File.Copy(from, to, overwrite: true);
+                    EnsureUe4ssEnabled(dest, record.Files);
                 }
+
+                record.SizeBytes = record.Files.Sum(f =>
+                {
+                    try { return new FileInfo(Path.Combine(dest, f)).Length; }
+                    catch { return 0L; }
+                });
+
+                CnsAnalyzer.Analyze(record);
+                record.PreviewImages = PickPreviewImages(record);
+                record.PreviewImage = record.PreviewImages.FirstOrDefault() ?? "";
+
+                ModStore.Save(record);
+                Log.Info($"已导入模组 [{record.Name}] 类型={record.Type} 文件数={record.Files.Count}");
+                return new ImportResult { Mod = record };
             }
-
-            record.SizeBytes = record.Files.Sum(f =>
+            catch
             {
-                try { return new FileInfo(Path.Combine(dest, f)).Length; }
-                catch { return 0L; }
-            });
-
-            if (type == ModType.Ue4ss)
-            {
-                EnsureUe4ssEnabled(dest, record.Files);
+                try
+                {
+                    if (Directory.Exists(dest)) FileSafe.DeleteDirectoryForce(dest);
+                }
+                catch
+                {
+                    // best-effort orphan cleanup
+                }
+                throw;
             }
-
-            CnsAnalyzer.Analyze(record);
-            record.PreviewImages = PickPreviewImages(record);
-            record.PreviewImage = record.PreviewImages.FirstOrDefault() ?? "";
-
-            ModStore.Save(record);
-            Log.Info($"已导入模组 [{record.Name}] 类型={record.Type} 文件数={record.Files.Count}");
-            return new ImportResult { Mod = record };
         }
         catch (Exception ex)
         {
@@ -278,9 +294,9 @@ public static class ModImporter
     /// Packs recorded without the SB\ prefix (archive starts at Binaries/ or Content/) were
     /// previously deployed below ~mods. Move them to GameRoot and add the SB\ prefix.
     /// </summary>
-    public static int MigrateGameRootOverlaysV2()
+    public static int MigrateGameRootOverlaysV2(IAppState? stateOverride = null)
     {
-        var state = AppServices.State;
+        var state = stateOverride ?? AppServices.State;
         var migrated = 0;
 
         foreach (var record in state.Library.ToList())
@@ -345,7 +361,11 @@ public static class ModImporter
     }
 
     private static bool IsLogicModPath(string rel)
-        => rel.Replace('/', '\\').Contains(@"\LogicMods\", StringComparison.OrdinalIgnoreCase);
+    {
+        var normalized = rel.Replace('/', '\\');
+        return normalized.StartsWith(@"LogicMods\", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Contains(@"\LogicMods\", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>True when the archive is only BPModLoader files (plus docs).</summary>
     public static bool IsLogicModArchive(IReadOnlyList<string> files, out List<string> logicFiles)
@@ -359,6 +379,10 @@ public static class ModImporter
     private static string NormalizeLogicModRel(string rel)
     {
         var normalized = rel.Replace('/', '\\');
+        if (normalized.StartsWith(@"LogicMods\", StringComparison.OrdinalIgnoreCase))
+        {
+            return @"SB\Content\Paks\" + normalized;
+        }
         var index = normalized.IndexOf(@"\LogicMods\", StringComparison.OrdinalIgnoreCase);
         if (index >= 0)
         {
@@ -407,9 +431,9 @@ public static class ModImporter
     /// Older versions stripped the SB\ prefix from CNS/UE4SS packs and deployed them below ~mods.
     /// Move those records to the GameRoot type so their files merge into the game root again.
     /// </summary>
-    public static int MigrateGameRootOverlays()
+    public static int MigrateGameRootOverlays(IAppState? stateOverride = null)
     {
-        var state = AppServices.State;
+        var state = stateOverride ?? AppServices.State;
         var migrated = 0;
 
         foreach (var record in state.Library.ToList())
@@ -430,9 +454,8 @@ public static class ModImporter
                 Deployer.Undeploy(record.Id);
             }
 
-            record.Files = record.Files
-                .Select(f => f.StartsWith(@"SB\", StringComparison.OrdinalIgnoreCase) ? f : @"SB\" + f)
-                .ToList();
+            // Move the library files on disk too so ComputeTargets resolves existing sources.
+            record.Files = AddSbPrefixAndMoveFiles(record);
             record.Type = ModType.GameRoot;
             ModStore.Save(record);
 
@@ -476,15 +499,16 @@ public static class ModImporter
     {
         var lower = relFiles.Select(f => f.ToLowerInvariant().Replace('/', '\\')).ToList();
 
-        if (lower.Any(f => f.EndsWith(".pak") || f.EndsWith(".ucas") || f.EndsWith(".utoc")))
-        {
-            return ModType.Pak;
-        }
         if (lower.Any(f => f.EndsWith(".dekcns.json") || f.EndsWith(".dekani.json")))
         {
             return ModType.Cns;
         }
-        if (lower.Any(f => f.EndsWith("dwmapi.dll") || f.EndsWith("xinput1_3.dll") || f.Contains(@"\ue4ss\")))
+        if (lower.Any(f => f.EndsWith(".pak") || f.EndsWith(".ucas") || f.EndsWith(".utoc")))
+        {
+            return ModType.Pak;
+        }
+        if (lower.Any(f => f.EndsWith("dwmapi.dll") || f.EndsWith("xinput1_3.dll") ||
+                           f.EndsWith(@"ue4ss\ue4ss.dll") || f == "ue4ss.dll"))
         {
             return ModType.Ue4ssRuntime;
         }
@@ -499,13 +523,14 @@ public static class ModImporter
         return ModType.Loose;
     }
 
-    private static void EnsureUe4ssEnabled(string destDir, IEnumerable<string> files)
+    private static void EnsureUe4ssEnabled(string destDir, List<string> files)
     {
-        // UE4SS requires an enabled.txt next to scripts/ for a mod to load.
+        // UE4SS requires an enabled.txt next to scripts/ for a mod to load; record it in Files so Deployer deploys it.
         var existing = files.FirstOrDefault(f => f.Equals("enabled.txt", StringComparison.OrdinalIgnoreCase));
         if (existing is null && files.Any(f => f.StartsWith("scripts\\", StringComparison.OrdinalIgnoreCase)))
         {
-            File.WriteAllText(Path.Combine(destDir, "enabled.txt"), "");
+            FileSafe.WriteAllText(Path.Combine(destDir, "enabled.txt"), "");
+            files.Add("enabled.txt");
         }
     }
 

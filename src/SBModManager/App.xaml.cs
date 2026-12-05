@@ -94,7 +94,7 @@ public partial class App : Application
                 UiTask.Safe(RunSelfUpdateAsync);
             }
 
-            if (Services.AppState.Instance.Config.HandleNxmLinks)
+            if (Services.AppServices.State.Config.HandleNxmLinks)
             {
                 var exePath = Environment.ProcessPath;
                 if (!string.IsNullOrWhiteSpace(exePath))
@@ -121,19 +121,33 @@ public partial class App : Application
 
     private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _requestTimer;
 
+    internal static void StopRequestPump()
+    {
+        _requestTimer?.Stop();
+        _requestTimer = null;
+    }
+
     private static void StartRequestPump(MainWindow window)
     {
         var timer = window.DispatcherQueue.CreateTimer();
         _requestTimer = timer;
         timer.Interval = TimeSpan.FromSeconds(1);
-        timer.Tick += (_, _) =>
+        timer.Tick += async (_, _) =>
         {
-            foreach (var request in Services.SingleInstance.Drain())
+            try
             {
-                var nxm = request.Kind == "nxm" && !string.IsNullOrWhiteSpace(request.Payload)
-                    ? request.Payload
-                    : null;
-                window.HandleExternalRequest(nxm);
+                var requests = await Task.Run(Services.SingleInstance.Drain);
+                foreach (var request in requests)
+                {
+                    var nxm = request.Kind == "nxm" && !string.IsNullOrWhiteSpace(request.Payload)
+                        ? request.Payload
+                        : null;
+                    window.HandleExternalRequest(nxm);
+                }
+            }
+            catch (Exception ex)
+            {
+                Services.Log.Warn("处理转发请求失败: " + ex.Message);
             }
         };
         timer.Start();
