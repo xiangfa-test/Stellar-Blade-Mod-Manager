@@ -37,28 +37,45 @@ public static class NxmHandler
         {
             return false;
         }
+        if (url.Any(char.IsControl) || url.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
 
         var collectionMatch = Regex.Match(url,
-            @"^nxm://(?<domain>[^/]+)/collections/(?<slug>[A-Za-z0-9]+)(?:/revisions/(?<rev>\d+))?(?:\?.*)?$",
+            @"^nxm://(?<domain>[A-Za-z0-9_-]+)/collections/(?<slug>[A-Za-z0-9]+)(?:/revisions/(?<rev>[0-9]+))?(?:\?.*)?$",
             RegexOptions.IgnoreCase);
         if (collectionMatch.Success)
         {
+            int? rev = null;
+            if (collectionMatch.Groups["rev"].Success)
+            {
+                if (!int.TryParse(collectionMatch.Groups["rev"].Value, out var parsedRev) || parsedRev <= 0)
+                {
+                    return false;
+                }
+                rev = parsedRev;
+            }
             link = new NxmLink
             {
                 Raw = url,
-                Domain = collectionMatch.Groups["domain"].Value,
+                Domain = collectionMatch.Groups["domain"].Value.ToLowerInvariant(),
                 CollectionSlug = collectionMatch.Groups["slug"].Value,
-                CollectionRevision = collectionMatch.Groups["rev"].Success
-                    ? int.Parse(collectionMatch.Groups["rev"].Value)
-                    : null,
+                CollectionRevision = rev,
             };
             return true;
         }
 
         var match = Regex.Match(url,
-            @"^nxm://(?<domain>[^/]+)/mods/(?<mod>\d+)/files/(?<file>\d+)(?:\?(?<query>.*))?$",
+            @"^nxm://(?<domain>[A-Za-z0-9_-]+)/mods/(?<mod>[0-9]+)/files/(?<file>[0-9]+)(?:\?(?<query>.*))?$",
             RegexOptions.IgnoreCase);
         if (!match.Success) return false;
+
+        if (!int.TryParse(match.Groups["mod"].Value, out var modId) || modId <= 0 ||
+            !int.TryParse(match.Groups["file"].Value, out var fileId) || fileId <= 0)
+        {
+            return false;
+        }
 
         var query = match.Groups["query"].Value;
         string? key = null, expires = null;
@@ -66,16 +83,23 @@ public static class NxmHandler
         {
             var parts = pair.Split('=', 2);
             if (parts.Length != 2) continue;
-            if (parts[0].Equals("key", StringComparison.OrdinalIgnoreCase)) key = Uri.UnescapeDataString(parts[1]);
-            else if (parts[0].Equals("expires", StringComparison.OrdinalIgnoreCase)) expires = parts[1];
+            if (parts[0].Equals("key", StringComparison.OrdinalIgnoreCase))
+            {
+                try { key = Uri.UnescapeDataString(parts[1]); }
+                catch { return false; }
+            }
+            else if (parts[0].Equals("expires", StringComparison.OrdinalIgnoreCase))
+            {
+                expires = parts[1];
+            }
         }
 
         link = new NxmLink
         {
             Raw = url,
-            Domain = match.Groups["domain"].Value,
-            ModId = int.Parse(match.Groups["mod"].Value),
-            FileId = int.Parse(match.Groups["file"].Value),
+            Domain = match.Groups["domain"].Value.ToLowerInvariant(),
+            ModId = modId,
+            FileId = fileId,
             Key = key,
             Expires = expires,
         };
@@ -88,11 +112,15 @@ public static class NxmHandler
         return key?.GetValue(null) as string;
     }
 
+    private static string ExpectedCommand(string exePath) => $"\"{exePath}\" --nxm \"%1\"";
+
     public static bool IsRegisteredTo(string exePath)
     {
-        var command = GetCurrentCommand();
-        return !string.IsNullOrWhiteSpace(command) &&
-               command.Contains(exePath, StringComparison.OrdinalIgnoreCase);
+        var command = GetCurrentCommand()?.Trim();
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        using var proto = Registry.CurrentUser.OpenSubKey(ProtocolKey);
+        if (proto?.GetValue("URL Protocol") is null) return false;
+        return string.Equals(command, ExpectedCommand(exePath), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -104,8 +132,13 @@ public static class NxmHandler
         try
         {
             if (IsRegisteredTo(exePath)) return;
+            using (var protocol = Registry.CurrentUser.CreateSubKey(ProtocolKey, true))
+            {
+                protocol?.SetValue(null, "URL:NXM Protocol");
+                protocol?.SetValue("URL Protocol", "");
+            }
             using var commandKey = Registry.CurrentUser.CreateSubKey(CommandKey, true);
-            commandKey?.SetValue(null, $"\"{exePath}\" --nxm \"%1\"");
+            commandKey?.SetValue(null, ExpectedCommand(exePath));
             Log.Info("已把 nxm:// 处理程序更新到当前程序路径: " + exePath);
         }
         catch (Exception ex)

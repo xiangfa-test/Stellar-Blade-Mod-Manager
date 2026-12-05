@@ -81,15 +81,7 @@ public static class SingleInstance
             }
             catch (UnauthorizedAccessException)
             {
-                // Created by an elevated instance: still try to open it for signalling.
-                try
-                {
-                    using var existing = Mutex.OpenExisting(name);
-                }
-                catch
-                {
-                    // ignore
-                }
+                // Created by an elevated instance: another instance is already running.
             }
             catch
             {
@@ -136,7 +128,11 @@ public static class SingleInstance
             try
             {
                 Directory.CreateDirectory(dir);
-                File.WriteAllText(Path.Combine(dir, name), payload);
+                // Atomic temp-then-rename so the running instance's 1s poller never reads a partial file.
+                var finalPath = Path.Combine(dir, name);
+                var tmpPath = finalPath + ".tmp";
+                File.WriteAllText(tmpPath, payload);
+                File.Move(tmpPath, finalPath, overwrite: true);
                 written++;
             }
             catch
@@ -155,7 +151,7 @@ public static class SingleInstance
         }
     }
 
-    /// <summary>Called by the running instance (UI thread) to pick up forwarded requests.</summary>
+    /// <summary>Called by the running instance to pick up forwarded requests.</summary>
     public static List<InstanceRequest> Drain()
     {
         var result = new List<InstanceRequest>();
@@ -168,10 +164,22 @@ public static class SingleInstance
                 if (!Directory.Exists(dir)) continue;
                 foreach (var file in Directory.EnumerateFiles(dir))
                 {
+                    if (result.Count >= MaxRequestsPerDrain) break;
+                    var kind = Path.GetExtension(file).TrimStart('.');
+                    if (!kind.Equals("nxm", StringComparison.OrdinalIgnoreCase) &&
+                        !kind.Equals("show", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     try
                     {
-                        var payload = File.ReadAllText(file);
-                        var kind = Path.GetExtension(file).TrimStart('.');
+                        var info = new FileInfo(file);
+                        if (info.Length > MaxPayloadLength * 4)
+                        {
+                            File.Delete(file);
+                            continue;
+                        }
+                        var payload = SanitizePayload(File.ReadAllText(file));
                         // The same request is written to every writable queue dir; only handle once.
                         var dedupe = kind + "|" + payload;
                         if (seenPayloads.Add(dedupe))

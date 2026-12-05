@@ -123,7 +123,13 @@ public static class GameLocator
     {
         foreach (var name in new[] { "SB", "SB-Win64-Shipping" })
         {
-            if (Process.GetProcessesByName(name).Length > 0) return true;
+            var procs = Process.GetProcessesByName(name);
+            var found = procs.Length > 0;
+            foreach (var proc in procs)
+            {
+                try { proc.Dispose(); } catch { /* ignore */ }
+            }
+            if (found) return true;
         }
         return false;
     }
@@ -132,14 +138,14 @@ public static class GameLocator
     {
         if (mode == "steam")
         {
-            Process.Start(new ProcessStartInfo($"steam://rungameid/{SteamAppId}") { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo($"steam://rungameid/{SteamAppId}") { UseShellExecute = true });
             return;
         }
         if (!IsValidGameDir(gameDir))
         {
             throw new InvalidOperationException("游戏目录无效，无法直接启动。");
         }
-        Process.Start(new ProcessStartInfo(Path.Combine(gameDir!, "SB.exe"))
+        using var __ = Process.Start(new ProcessStartInfo(Path.Combine(gameDir!, "SB.exe"))
         {
             WorkingDirectory = gameDir!,
             UseShellExecute = true,
@@ -151,7 +157,7 @@ public static class GameLocator
         try
         {
             Directory.CreateDirectory(path);
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
         catch (Exception ex)
         {

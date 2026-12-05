@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace SBModManager.Services;
 
@@ -65,16 +65,22 @@ public static class AppUpdater
                 }
             }
 
+            var cutoff = DateTime.UtcNow - TimeSpan.FromHours(24);
             foreach (var file in Directory.EnumerateFiles(root))
             {
                 var name = Path.GetFileName(file);
-                if (name.StartsWith("update-", StringComparison.OrdinalIgnoreCase) ||
-                    name.StartsWith("collection-", StringComparison.OrdinalIgnoreCase) ||
-                    name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                var isUpdateArtifact = name.StartsWith("update-", StringComparison.OrdinalIgnoreCase) ||
+                                       name.StartsWith("collection-", StringComparison.OrdinalIgnoreCase) ||
+                                       name.StartsWith("sbmm-apply-update-", StringComparison.OrdinalIgnoreCase) ||
+                                       name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase);
+                var isStaleDownloadArtifact = (name.StartsWith("nexus-", StringComparison.OrdinalIgnoreCase) ||
+                                               name.StartsWith("nxm-", StringComparison.OrdinalIgnoreCase)) &&
+                                              File.GetLastWriteTimeUtc(file) < cutoff;
+                if (isUpdateArtifact || isStaleDownloadArtifact)
                 {
                     try
                     {
-                        File.Delete(file);
+                        FileSafe.DeleteFileForce(file);
                         removed++;
                     }
                     catch (Exception ex)
@@ -148,11 +154,17 @@ public static class AppUpdater
         Directory.CreateDirectory(root);
         var zipPath = Path.Combine(root, "update.zip");
 
-        await GitHubService.DownloadAsync(info.Package.DownloadUrl, zipPath, progress, ct).ConfigureAwait(false);
-
-        // 有校验清单就必须匹配：校验不过的文件直接删除，绝不进入解压/替换流程。
-        if (info.Checksums is not null)
+        try
         {
+            // Refuse unsigned/unverified releases that omit SHA256SUMS.txt so an attacker or
+            // broken mirror cannot silently bypass integrity verification.
+            if (info.Checksums is null)
+            {
+                throw new InvalidOperationException("该 Release 缺少 SHA256SUMS.txt 校验清单，已拒绝自动更新。");
+            }
+
+            await GitHubService.DownloadAsync(info.Package.DownloadUrl, zipPath, progress, ct).ConfigureAwait(false);
+
             var sumsPath = Path.Combine(root, "SHA256SUMS.txt");
             await GitHubService.DownloadAsync(info.Checksums.DownloadUrl, sumsPath, null, ct).ConfigureAwait(false);
             var expected = ParseChecksum(await File.ReadAllTextAsync(sumsPath, ct).ConfigureAwait(false), info.Package.Name);
@@ -170,35 +182,33 @@ public static class AppUpdater
                     $"下载的安装包校验失败（期望 {Preview(expected)}…，实际 {Preview(actual)}…），已删除文件。");
             }
             Log.Info("更新包 SHA256 校验通过: " + actual);
+
+            var stage = Path.Combine(root, "stage");
+            if (Directory.Exists(stage)) FileSafe.DeleteDirectoryForce(stage);
+
+            ArchiveService.ExtractZipSafe(zipPath, stage);
+
+            var staged = Path.Combine(stage, "SBModManager");
+            if (!Directory.Exists(staged)) staged = stage;
+            var incomplete = ValidateStagedApp(staged);
+            if (incomplete is not null)
+            {
+                throw new InvalidOperationException("更新包不完整：" + incomplete);
+            }
+            return staged;
         }
-        else
+        catch
         {
-            // 没有校验清单时不能静默放过：明确记录，并至少确认下载物是完整可读的 zip。
-            Log.Warn("该 Release 没有 SHA256SUMS.txt，跳过 SHA256 校验，改为校验 zip 可读性: " + info.Version);
-            EnsureReadableZip(zipPath);
+            try
+            {
+                if (Directory.Exists(root)) FileSafe.DeleteDirectoryForce(root);
+            }
+            catch
+            {
+                // best-effort cleanup
+            }
+            throw;
         }
-
-        var stage = Path.Combine(root, "stage");
-        if (Directory.Exists(stage)) Directory.Delete(stage, recursive: true);
-
-        var limitError = ArchiveService.EnsureZipWithinLimits(zipPath);
-        if (limitError is not null)
-        {
-            throw new InvalidOperationException(limitError);
-        }
-
-        ZipFile.ExtractToDirectory(zipPath, stage);
-
-        // Some zips may not have the top-level folder; accept either layout but insist on a
-        // complete app, otherwise replacing the running install would break it.
-        var staged = Path.Combine(stage, "SBModManager");
-        if (!Directory.Exists(staged)) staged = stage;
-        var incomplete = ValidateStagedApp(staged);
-        if (incomplete is not null)
-        {
-            throw new InvalidOperationException("更新包不完整：" + incomplete);
-        }
-        return staged;
     }
 
     /// <summary>
@@ -224,104 +234,199 @@ public static class AppUpdater
         return null;
     }
 
-    /// <summary>Start a helper that waits for this process to exit, copies the files and restarts the app.</summary>
-    public static void StartUpdater(string stagedAppDir)
+    /// <summary>
+    /// Resolve the dedicated <c>update-xxxxxxxx</c> staging root under TempRoot so cleanup never
+    /// deletes TempRoot itself (even for flat zips without a top-level SBModManager folder).
+    /// </summary>
+    internal static string? ResolveCleanupRoot(string stagedAppDir, string? tempRootOverride = null)
     {
-        var appDir = AppContext.BaseDirectory.TrimEnd('\\');
-        var exePath = Path.Combine(appDir, "SBModManager.exe");
-        var scriptPath = Path.Combine(AppPaths.TempRoot, "sbmm-apply-update-" + Guid.NewGuid().ToString("N")[..8] + ".ps1");
+        try
+        {
+            var tempRoot = Path.GetFullPath(tempRootOverride ?? AppPaths.TempRoot).TrimEnd('\\');
+            var cur = Path.GetFullPath(stagedAppDir).TrimEnd('\\');
+            for (var depth = 0; depth < 4 && !string.IsNullOrEmpty(cur); depth++)
+            {
+                var parent = Path.GetDirectoryName(cur)?.TrimEnd('\\');
+                var name = Path.GetFileName(cur);
+                if (string.Equals(parent, tempRoot, StringComparison.OrdinalIgnoreCase) &&
+                    name.StartsWith("update-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return cur;
+                }
+                cur = parent ?? "";
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+        return null;
+    }
 
-        var script = """
-$ErrorActionPreference = 'SilentlyContinue'
-$parent = __PID__
-$source = '__SOURCE__'
-$target = '__TARGET__'
-$exe = '__EXE__'
+    internal static string BuildUpdaterScript() => """
+$ErrorActionPreference = 'Stop'
+$parent = [int]$env:SBMM_UPD_PID
+$source = $env:SBMM_UPD_SOURCE
+$target = $env:SBMM_UPD_TARGET
+$exe = $env:SBMM_UPD_EXE
+$cleanup = $env:SBMM_UPD_CLEANUP
+$logFile = Join-Path $target 'update-error.log'
 
 $deadline = (Get-Date).AddSeconds(120)
 while ((Get-Process -Id $parent -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
     Start-Sleep -Milliseconds 300
 }
+if (Get-Process -Id $parent -ErrorAction SilentlyContinue) {
+    Add-Content -LiteralPath $logFile -Value ("update aborted: parent process still running at " + (Get-Date))
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    exit 1
+}
 Start-Sleep -Milliseconds 800
 
+$backup = Join-Path ([System.IO.Path]::GetTempPath()) ("sbmm-rollback-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$backedUp = $false
+try {
+    New-Item -ItemType Directory -Path $backup -Force | Out-Null
+    foreach ($core in @('SBModManager.exe', 'SBModManager.dll', 'SBModManager.runtimeconfig.json', 'SBModManager.deps.json', 'strings.json')) {
+        $p = Join-Path $target $core
+        if (Test-Path -LiteralPath $p) {
+            Copy-Item -LiteralPath $p -Destination $backup -Force
+            $backedUp = $true
+        }
+    }
+} catch {
+    $backedUp = $false
+}
+
 $ok = $false
+$lastErr = ''
 for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
     try {
-        Copy-Item -Path (Join-Path $source '*') -Destination $target -Recurse -Force -ErrorAction Stop
+        Get-ChildItem -LiteralPath $source -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force -ErrorAction Stop
+        }
         $ok = $true
     } catch {
+        $lastErr = $_.Exception.Message
         Start-Sleep -Milliseconds 500
     }
 }
 
 if ($ok) {
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
     Start-Process -FilePath $exe
-    Remove-Item -Path (Split-Path (Split-Path $source -Parent) -Parent) -Recurse -Force
+    if ($cleanup -and (Test-Path -LiteralPath $cleanup)) {
+        Remove-Item -LiteralPath $cleanup -Recurse -Force -ErrorAction SilentlyContinue
+    }
 } else {
-    Add-Content -Path (Join-Path $target 'update-error.log') -Value ("update failed at " + (Get-Date))
+    if ($backedUp -and (Test-Path -LiteralPath $backup)) {
+        try {
+            Get-ChildItem -LiteralPath $backup -Force | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Add-Content -LiteralPath $logFile -Value ("update failed at " + (Get-Date) + ": " + $lastErr)
+    if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ErrorAction SilentlyContinue }
 }
-Remove-Item -Path $PSCommandPath -Force
-"""
-            .Replace("__PID__", Environment.ProcessId.ToString())
-            .Replace("__SOURCE__", stagedAppDir.Replace("'", "''"))
-            .Replace("__TARGET__", appDir.Replace("'", "''"))
-            .Replace("__EXE__", exePath.Replace("'", "''"));
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+""";
 
-        File.WriteAllText(scriptPath, script);
+    /// <summary>Start a helper that waits for this process to exit, copies the files and restarts the app.</summary>
+    public static void StartUpdater(string stagedAppDir)
+    {
+        var appDir = AppContext.BaseDirectory.TrimEnd('\\');
+        var exePath = Path.Combine(appDir, "SBModManager.exe");
+        var cleanupRoot = ResolveCleanupRoot(stagedAppDir) ?? "";
+        var scriptPath = Path.Combine(AppPaths.TempRoot, "sbmm-apply-update-" + Guid.NewGuid().ToString("N")[..8] + ".ps1");
+
+        // Write UTF-8 with BOM so Windows PowerShell 5.1 always decodes UTF-8 properly on Chinese systems,
+        // and pass all paths via Environment variables to eliminate quoting/injection/wildcard issues.
+        var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+        File.WriteAllText(scriptPath, BuildUpdaterScript(), utf8Bom);
         Log.Info("启动更新脚本: " + scriptPath);
 
-        var psi = new ProcessStartInfo
+        var psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        var psi = new ProcessStartInfo(psExe)
         {
-            FileName = "powershell.exe",
-            Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-NonInteractive");
+        psi.ArgumentList.Add("-ExecutionPolicy");
+        psi.ArgumentList.Add("Bypass");
+        psi.ArgumentList.Add("-WindowStyle");
+        psi.ArgumentList.Add("Hidden");
+        psi.ArgumentList.Add("-File");
+        psi.ArgumentList.Add(scriptPath);
+        psi.Environment["SBMM_UPD_PID"] = Environment.ProcessId.ToString();
+        psi.Environment["SBMM_UPD_SOURCE"] = stagedAppDir;
+        psi.Environment["SBMM_UPD_TARGET"] = appDir;
+        psi.Environment["SBMM_UPD_EXE"] = exePath;
+        psi.Environment["SBMM_UPD_CLEANUP"] = cleanupRoot;
         Process.Start(psi);
     }
 
     public static int CompareVersions(string left, string right)
     {
-        static int[] Parts(string value) => value
-            .Split('.', '-', '+')
-            .Select(part => int.TryParse(part, out var number) ? number : 0)
-            .ToArray();
+        static (int[] Core, string? Pre) Parse(string value)
+        {
+            var trimmed = (value ?? "").Trim().TrimStart('v', 'V');
+            var plus = trimmed.IndexOf('+');
+            if (plus >= 0) trimmed = trimmed[..plus];
 
-        var a = Parts(left);
-        var b = Parts(right);
+            string? pre = null;
+            var dash = trimmed.IndexOf('-');
+            if (dash >= 0)
+            {
+                pre = trimmed[(dash + 1)..];
+                trimmed = trimmed[..dash];
+            }
+
+            var core = trimmed.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                .Select(part => int.TryParse(part, out var number) ? number : 0)
+                .ToArray();
+            return (core, string.IsNullOrWhiteSpace(pre) ? null : pre);
+        }
+
+        var (a, preA) = Parse(left);
+        var (b, preB) = Parse(right);
         for (var i = 0; i < Math.Max(a.Length, b.Length); i++)
         {
             var x = i < a.Length ? a[i] : 0;
             var y = i < b.Length ? b[i] : 0;
             if (x != y) return x.CompareTo(y);
         }
+
+        // SemVer: a normal release is always greater than a prerelease of the same core version.
+        if (preA is null && preB is null) return 0;
+        if (preA is null) return 1;
+        if (preB is null) return -1;
+
+        var segA = preA.Split('.');
+        var segB = preB.Split('.');
+        for (var i = 0; i < Math.Max(segA.Length, segB.Length); i++)
+        {
+            if (i >= segA.Length) return -1;
+            if (i >= segB.Length) return 1;
+            var numA = int.TryParse(segA[i], out var ia);
+            var numB = int.TryParse(segB[i], out var ib);
+            var cmp = (numA, numB) switch
+            {
+                (true, true) => ia.CompareTo(ib),
+                (true, false) => -1,
+                (false, true) => 1,
+                _ => string.Compare(segA[i], segB[i], StringComparison.OrdinalIgnoreCase),
+            };
+            if (cmp != 0) return cmp;
+        }
         return 0;
     }
 
     /// <summary>First 12 characters of a hash, for log/error messages (tolerates short values).</summary>
     private static string Preview(string value) => value.Length <= 12 ? value : value[..12];
-
-    /// <summary>No manifest available: at least prove the download is a readable, non-empty zip.</summary>
-    private static void EnsureReadableZip(string zipPath)
-    {
-        try
-        {
-            using var archive = ZipFile.OpenRead(zipPath);
-            if (archive.Entries.Count > 0) return;
-
-            TryDeleteFile(zipPath);
-            throw new InvalidOperationException("下载的更新包是空的，已取消更新。");
-        }
-        catch (InvalidOperationException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            TryDeleteFile(zipPath);
-            throw new InvalidOperationException("下载的更新包不是可读的 zip（可能被截断），已删除文件。", ex);
-        }
-    }
 
     private static void TryDeleteFile(string path)
     {

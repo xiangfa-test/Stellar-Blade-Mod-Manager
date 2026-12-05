@@ -16,6 +16,8 @@ public sealed class DownloadFallbackController
     private readonly DispatcherQueue _queue;
     private readonly Action<string> _openUrl;
     private DispatcherQueueTimer? _timer;
+    private Storyboard? _activeStoryboard;
+    private int _generation;
     private string _url = "";
     private int _seconds;
 
@@ -36,18 +38,32 @@ public sealed class DownloadFallbackController
         if (string.IsNullOrWhiteSpace(error)) return false;
         return error.Contains("premium", StringComparison.OrdinalIgnoreCase) ||
                error.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
-               error.Contains("403", StringComparison.Ordinal) ||
-               error.Contains("401", StringComparison.Ordinal);
+               error.Contains("免费账号", StringComparison.Ordinal) ||
+               error.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase) ||
+               error.Contains("API 403", StringComparison.OrdinalIgnoreCase) ||
+               error.Contains("Nexus 403", StringComparison.OrdinalIgnoreCase);
     }
 
     public void Show(string url, int seconds = 3)
     {
+        if (!_bar.IsLoaded) return;
+        _generation++;
+        _activeStoryboard?.Stop();
+        _activeStoryboard = null;
+
         _url = url;
         _seconds = seconds;
         _bar.Severity = InfoBarSeverity.Warning;
-        _bar.Title = "无法通过 API 下载";
+        _bar.Title = Services.Localization.T("无法通过 API 下载");
         _bar.Message = BuildMessage();
-        _bar.ActionButton = _bar.ActionButton ?? new Button { Content = "立即打开" };
+        if (_bar.ActionButton is Button existingButton)
+        {
+            existingButton.Content = Services.Localization.T("立即打开");
+        }
+        else
+        {
+            _bar.ActionButton = new Button { Content = Services.Localization.T("立即打开") };
+        }
         if (_bar.ActionButton is Button button)
         {
             button.Click -= OpenNow_Click;
@@ -63,6 +79,11 @@ public sealed class DownloadFallbackController
         _timer.Interval = TimeSpan.FromSeconds(1);
         _timer.Tick += (_, _) =>
         {
+            if (!_bar.IsLoaded)
+            {
+                StopCountdown();
+                return;
+            }
             _seconds--;
             if (_seconds <= 0)
             {
@@ -81,16 +102,16 @@ public sealed class DownloadFallbackController
     }
 
     private string BuildMessage()
-        => "Nexus 免费账号不能通过 API 获取下载链接。" +
-           $"{Math.Max(_seconds, 1)} 秒后自动打开网页下载，也可以点「立即打开」。";
+        => string.Format(
+            Services.Localization.T("Nexus 免费账号不能通过 API 获取下载链接。{0} 秒后自动打开网页下载，也可以点「立即打开」。"),
+            Math.Max(_seconds, 1));
 
     private void OpenNow_Click(object sender, RoutedEventArgs e) => OpenAndHide();
 
     private void OpenAndHide()
     {
         Services.Log.Info("下载回退提示: 打开网页 " + _url);
-        _timer?.Stop();
-        _timer = null;
+        StopCountdown();
         var url = _url;
         Hide();
         if (!string.IsNullOrWhiteSpace(url)) _openUrl(url);
@@ -98,6 +119,8 @@ public sealed class DownloadFallbackController
 
     private void Hide()
     {
+        var gen = _generation;
+        _activeStoryboard?.Stop();
         var fade = new DoubleAnimation
         {
             To = 0,
@@ -110,7 +133,11 @@ public sealed class DownloadFallbackController
 
         var storyboard = new Storyboard();
         storyboard.Children.Add(fade);
-        storyboard.Completed += (_, _) => _bar.IsOpen = false;
+        storyboard.Completed += (_, _) =>
+        {
+            if (_generation == gen) _bar.IsOpen = false;
+        };
+        _activeStoryboard = storyboard;
         storyboard.Begin();
     }
 

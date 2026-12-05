@@ -9,6 +9,7 @@ public static class NexusInstaller
         NexusModDetail? detail, string apiKey, IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        string? temp = null;
         try
         {
             var files = detail?.Files is { Count: > 0 } known
@@ -19,15 +20,15 @@ public static class NexusInstaller
             if (main is null) return (null, "该模组没有可下载的主文件。");
 
             progress?.Report("获取下载地址…");
-            var uri = await NexusService.GetDownloadLinkAsync(domain, modId, main.FileId, apiKey)
+            var uri = await NexusService.GetDownloadLinkAsync(domain, modId, main.FileId, apiKey, ct: ct)
                 .ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(uri))
             {
-                return (null, "Nexus 没有返回下载地址（免费账号可能受限），请改用网页下载。");
+                return (null, "Nexus 没有返回下载地址（免费账号可能受限 / Premium 权限不足），请改用网页下载。");
             }
 
             Directory.CreateDirectory(AppPaths.TempRoot);
-            var temp = Path.Combine(AppPaths.TempRoot, $"nexus-{modId}-{main.FileId}.zip");
+            temp = Path.Combine(AppPaths.TempRoot, $"nexus-{modId}-{main.FileId}.zip");
             progress?.Report("下载中…");
             await ResumableDownloader.DownloadAsync(uri, temp, null, ct).ConfigureAwait(false);
 
@@ -54,22 +55,24 @@ public static class NexusInstaller
             ModStore.Save(record);
             AppServices.State.ReloadLibrary();
 
-            try
-            {
-                File.Delete(temp);
-            }
-            catch
-            {
-                // ignore
-            }
-
             progress?.Report("完成");
             return (record, null);
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, "已取消下载。");
         }
         catch (Exception ex)
         {
             Log.Error("N 网下载导入失败", ex);
             return (null, ex.Message);
+        }
+        finally
+        {
+            if (temp is not null)
+            {
+                ResumableDownloader.CleanupArtifacts(temp);
+            }
         }
     }
 }

@@ -41,17 +41,19 @@ public static class NexusBrowser
             _ => "updated",
         };
 
-        // v3 search is public and paginated; pull pages until we have enough (or the term is found).
+        // v3 search is public and paginated; pull pages until we have enough (or the server runs out).
         var result = new List<NexusModSummary>();
         var pageSize = Math.Clamp(count, 20, 100);
-        var pages = string.IsNullOrWhiteSpace(search) ? 1 : 3;
+        var pages = string.IsNullOrWhiteSpace(search)
+            ? (int)Math.Ceiling(count / (double)pageSize)
+            : 3;
 
         for (var page = 1; page <= pages; page++)
         {
             var pageResult = await NexusApiV3.SearchAsync(domain, sort, page, pageSize, apiKey, search, ct)
                 .ConfigureAwait(false);
             result.AddRange(pageResult.Mods);
-            if (result.Count >= count || pageResult.Mods.Count < pageSize) break;
+            if (result.Count >= count || pageResult.RawCount < pageSize) break;
         }
 
         return result.Take(count).ToList();

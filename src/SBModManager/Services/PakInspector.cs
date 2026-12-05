@@ -46,42 +46,61 @@ public static class PakInspector
         return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    private static readonly Regex BareAssetPattern = new(
+        @"[A-Za-z0-9_\-]+\.(?:uasset|uexp|ubulk|umap)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>Cap single .utoc read size so pathological files cannot trigger OOM.</summary>
+    private const long MaxUtocBytes = 128L * 1024 * 1024;
+
     public static IReadOnlyList<string> ExtractAssetPaths(string utocPath)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var bytes = File.ReadAllBytes(utocPath);
-            var text = Encoding.ASCII.GetString(bytes);
+            var info = new FileInfo(utocPath);
+            if (!info.Exists || info.Length == 0 || info.Length > MaxUtocBytes) return Array.Empty<string>();
+
+            // Scan NUL-delimited printable ASCII runs directly from raw bytes to avoid allocating
+            // millions of empty strings via Encoding.ASCII.GetString + Split('\0').
             var directory = "";
             var pending = new List<string>();
+            var tokenBuf = new List<byte>(128);
+            var fallbackHits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var raw in text.Split((char)0))
+            using (var stream = new FileStream(utocPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                var token = raw.Trim('\r', '\n', ' ');
-                if (token.Length < 3) continue;
-
-                if (token.EndsWith('/') || token.EndsWith('\\'))
+                var chunk = new byte[65536];
+                int read;
+                while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
                 {
-                    Flush(directory, pending, result);
-                    directory = Normalize(token);
-                    continue;
+                    for (var i = 0; i < read; i++)
+                    {
+                        var b = chunk[i];
+                        if (b >= 0x20 && b <= 0x7E)
+                        {
+                            if (tokenBuf.Count < 512) tokenBuf.Add(b);
+                        }
+                        else if (tokenBuf.Count > 0)
+                        {
+                            ProcessToken(tokenBuf, ref directory, pending, result, fallbackHits);
+                            tokenBuf.Clear();
+                        }
+                    }
                 }
-
-                if (AssetFilePattern.IsMatch(token))
+                if (tokenBuf.Count > 0)
                 {
-                    pending.Add(token);
+                    ProcessToken(tokenBuf, ref directory, pending, result, fallbackHits);
                 }
             }
 
             Flush(directory, pending, result);
 
-            // Fallback: some TOCs pack strings without NUL separators; scan the raw text for
-            // asset file names so we still catch overlaps (bare names only).
-            foreach (Match match in Regex.Matches(text, @"[A-Za-z0-9_\-]+\.(?:uasset|uexp|ubulk|umap)"))
+            // Fallback ONLY when NUL-delimited directory+file extraction produced nothing, so
+            // same-named assets in different directories never collide as false positives.
+            if (result.Count == 0 && fallbackHits.Count > 0)
             {
-                var name = match.Value;
-                if (AssetFilePattern.IsMatch(name)) result.Add(name);
+                foreach (var hit in fallbackHits) result.Add(hit);
             }
         }
         catch (Exception ex)
@@ -90,6 +109,39 @@ public static class PakInspector
         }
 
         return result.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static void ProcessToken(List<byte> tokenBuf, ref string directory, List<string> pending,
+        HashSet<string> result, HashSet<string> fallbackHits)
+    {
+        if (tokenBuf.Count < 3) return;
+        var token = Encoding.ASCII.GetString(tokenBuf.ToArray()).Trim();
+        if (token.Length < 3) return;
+
+        if (token.EndsWith('/') || token.EndsWith('\\'))
+        {
+            Flush(directory, pending, result);
+            directory = Normalize(token);
+            return;
+        }
+
+        if (AssetFilePattern.IsMatch(token))
+        {
+            pending.Add(token);
+            return;
+        }
+
+        if (result.Count == 0 && pending.Count == 0 &&
+            (token.Contains(".uasset", StringComparison.OrdinalIgnoreCase) ||
+             token.Contains(".uexp", StringComparison.OrdinalIgnoreCase) ||
+             token.Contains(".ubulk", StringComparison.OrdinalIgnoreCase) ||
+             token.Contains(".umap", StringComparison.OrdinalIgnoreCase)))
+        {
+            foreach (Match m in BareAssetPattern.Matches(token))
+            {
+                fallbackHits.Add(m.Value);
+            }
+        }
     }
 
     private static void Flush(string directory, List<string> pending, HashSet<string> result)

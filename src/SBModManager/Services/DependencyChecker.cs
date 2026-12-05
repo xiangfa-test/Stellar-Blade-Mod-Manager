@@ -33,15 +33,18 @@ public static class DependencyChecker
                        record.Files.Any(f => f.EndsWith(".dekcns.json", StringComparison.OrdinalIgnoreCase) ||
                                              f.EndsWith(".dekani.json", StringComparison.OrdinalIgnoreCase));
 
-        if (needsCns && !HasCnsBase(state))
+        var hasCnsBase = HasCnsBase(state, record.Id);
+        var reportedMissingCns = false;
+        if (needsCns && !hasCnsBase)
         {
             issues.Add(new DependencyIssue
             {
                 ModName = record.Name,
                 Missing = "Custom Nanosuit System 基础包",
-                Hint = "在 N 网安装 CNS 基础包（含 ue4ss/Mods/DekCNS 与 ~mods/CustomNanosuitSystem）后重试。",
+                Hint = "在 N 网安装并启用 CNS 基础包（含 ue4ss/Mods/DekCNS）后重试。",
                 Blocking = true,
             });
+            reportedMissingCns = true;
         }
 
         if (record.Type == ModType.Ue4ss && !Deployer.IsUe4ssInstalled(state.GameDir ?? ""))
@@ -60,15 +63,19 @@ public static class DependencyChecker
             if (string.IsNullOrWhiteSpace(requirement)) continue;
             if (requirement.Equals("None", StringComparison.OrdinalIgnoreCase)) continue;
 
-            if (requirement.Contains("CNS", StringComparison.OrdinalIgnoreCase) && !HasCnsBase(state))
+            if (requirement.Contains("CNS", StringComparison.OrdinalIgnoreCase))
             {
-                issues.Add(new DependencyIssue
+                if (!hasCnsBase && !reportedMissingCns)
                 {
-                    ModName = record.Name,
-                    Missing = "CNS 基础包（json Requirement: " + requirement + "）",
-                    Hint = "先安装 Custom Nanosuit System 基础包。",
-                    Blocking = true,
-                });
+                    issues.Add(new DependencyIssue
+                    {
+                        ModName = record.Name,
+                        Missing = "CNS 基础包（json Requirement: " + requirement + "）",
+                        Hint = "先安装并启用 Custom Nanosuit System 基础包。",
+                        Blocking = true,
+                    });
+                    reportedMissingCns = true;
+                }
                 continue;
             }
 
@@ -90,11 +97,21 @@ public static class DependencyChecker
         return issues;
     }
 
-    private static bool HasCnsBase(IAppState state)
+    private static bool HasCnsBase(IAppState state, string excludeModId)
     {
+        // Check if DekCNS script is already deployed in the game folder.
+        if (state.GameDir is { } gameDir)
+        {
+            var dekCnsDir = Path.Combine(Deployer.Ue4ssModsDir(gameDir), "DekCNS");
+            if (Directory.Exists(dekCnsDir)) return true;
+        }
+
+        // Otherwise check enabled (or installed) CNS base mods in the library, excluding this outfit itself.
         return state.Library.Any(m =>
-            m.Files.Any(f => f.Contains(@"CustomNanosuitSystem", StringComparison.OrdinalIgnoreCase) ||
-                             f.Contains(@"ue4ss\Mods\DekCNS", StringComparison.OrdinalIgnoreCase) ||
-                             f.Contains(@"ue4ss/Mods/DekCNS", StringComparison.OrdinalIgnoreCase)));
+            !string.Equals(m.Id, excludeModId, StringComparison.OrdinalIgnoreCase) &&
+            m.Files.Any(f =>
+                f.Contains(@"ue4ss\Mods\DekCNS", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains(@"ue4ss/Mods/DekCNS", StringComparison.OrdinalIgnoreCase) ||
+                f.EndsWith(@"DekCNS\scripts\main.lua", StringComparison.OrdinalIgnoreCase)));
     }
 }

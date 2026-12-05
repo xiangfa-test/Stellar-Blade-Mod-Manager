@@ -54,13 +54,20 @@ public static class CollectionInstaller
 
         if (exclusive)
         {
-            foreach (var other in state.Library)
+            foreach (var other in state.Library.ToList())
             {
                 if (other.Tags.Any(t => string.Equals(t, tag, StringComparison.OrdinalIgnoreCase))) continue;
                 if (!other.Tags.Any(IsCollectionTag)) continue;
                 if (state.IsEnabled(other.Id))
                 {
-                    Deployer.Undeploy(other.Id);
+                    try
+                    {
+                        Deployer.Undeploy(other.Id);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"{other.Name}: 停用失败（{ex.Message}）");
+                    }
                 }
             }
         }
@@ -73,7 +80,7 @@ public static class CollectionInstaller
                 enabled++;
                 continue;
             }
-            var result = Deployer.Deploy(record, gameDir, force: false);
+            var result = ModActions.Enable(record, force: false);
             if (result.Success)
             {
                 enabled++;
@@ -116,10 +123,11 @@ public static class CollectionInstaller
     /// One-time migration for libraries created before the local collection existed:
     /// mods without any collection tag become part of "本地安装".
     /// </summary>
-    public static int MigrateUntaggedToLocal()
+    public static int MigrateUntaggedToLocal(IAppState? stateOverride = null)
     {
+        var state = stateOverride ?? State;
         var migrated = 0;
-        foreach (var record in State.Library)
+        foreach (var record in state.Library)
         {
             if (record.Tags.Any(IsCollectionTag)) continue;
             record.Tags.Add(LocalTag);
@@ -128,7 +136,7 @@ public static class CollectionInstaller
         }
         if (migrated > 0)
         {
-            State.ReloadLibrary();
+            state.ReloadLibrary();
             Log.Info($"已把 {migrated} 个旧模组归入「{LocalTag}」合集");
         }
         return migrated;
@@ -173,6 +181,7 @@ public static class CollectionInstaller
         var enableAfter = options.EnableAfter && gameDir is not null;
         var tag = TagFor(collection);
 
+        var consecutivePremiumRefusals = 0;
         for (var i = 0; i < selected.Count; i++)
         {
             if (ct.IsCancellationRequested)
@@ -184,11 +193,19 @@ public static class CollectionInstaller
             var mod = selected[i];
             progress?.Report(new CollectionInstallProgress(i, selected.Count, mod.DisplayName, "准备下载…"));
 
-            if (options.SkipInstalled &&
-                state.Library.Any(r => r.NexusModId == mod.ModId && r.NexusFileId == mod.FileId))
+            if (options.SkipInstalled)
             {
-                report.Skipped++;
-                continue;
+                var existing = state.Library.FirstOrDefault(r => r.NexusModId == mod.ModId && r.NexusFileId == mod.FileId);
+                if (existing is not null)
+                {
+                    if (!existing.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase))
+                    {
+                        existing.Tags.Add(tag);
+                        ModStore.Save(existing);
+                    }
+                    report.Skipped++;
+                    continue;
+                }
             }
 
             string? temp = null;
@@ -196,21 +213,28 @@ public static class CollectionInstaller
             {
                 progress?.Report(new CollectionInstallProgress(i, selected.Count, mod.DisplayName, "获取下载地址…"));
                 var uri = await NexusService.GetDownloadLinkAsync(
-                    collection.GameDomain, mod.ModId, mod.FileId, apiKey, ct: ct);
+                    collection.GameDomain, mod.ModId, mod.FileId, apiKey, ct: ct).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(uri))
                 {
                     report.Failed++;
                     report.Errors.Add($"{mod.DisplayName}: Nexus 没有返回直链");
+                    consecutivePremiumRefusals++;
+                    if (consecutivePremiumRefusals >= 2)
+                    {
+                        report.Errors.Add("连续多次被 Nexus 拒绝直链（免费账号通常不支持批量 API 下载），已停止剩余请求，请改用「复制模组链接」。");
+                        break;
+                    }
                     continue;
                 }
+                consecutivePremiumRefusals = 0;
 
                 Directory.CreateDirectory(AppPaths.TempRoot);
                 temp = Path.Combine(AppPaths.TempRoot, $"collection-{mod.ModId}-{mod.FileId}.zip");
                 progress?.Report(new CollectionInstallProgress(i, selected.Count, mod.DisplayName, "下载中…"));
-                await GitHubService.DownloadAsync(uri, temp, ct: ct);
+                await GitHubService.DownloadAsync(uri, temp, ct: ct).ConfigureAwait(false);
 
                 progress?.Report(new CollectionInstallProgress(i, selected.Count, mod.DisplayName, "解压并导入…"));
-                var imported = ModImporter.ImportArchive(temp);
+                var imported = await ModImporter.ImportArchiveAsync(temp, null).ConfigureAwait(false);
                 if (imported.Mod is null)
                 {
                     report.Failed++;
@@ -222,11 +246,12 @@ public static class CollectionInstaller
                 if (!string.IsNullOrWhiteSpace(mod.DisplayName))
                 {
                     record.Name = mod.DisplayName.Trim();
-                    record.GroupKey = ModImporter.GroupKeyFor(record.Name, record.NexusModId);
                 }
                 record.NexusModId = mod.ModId;
                 record.NexusFileId = mod.FileId;
                 record.NexusDomain = collection.GameDomain;
+                // Compute GroupKey AFTER NexusModId is assigned so Nexus mods use nxm:<id> grouping.
+                record.GroupKey = ModImporter.GroupKeyFor(record.Name, record.NexusModId);
                 if (!string.IsNullOrWhiteSpace(mod.Version))
                 {
                     record.Version = mod.Version;
@@ -242,7 +267,7 @@ public static class CollectionInstaller
                 if (enableAfter)
                 {
                     progress?.Report(new CollectionInstallProgress(i, selected.Count, mod.DisplayName, "部署中…"));
-                    var deployed = Deployer.Deploy(record, gameDir!, force: false);
+                    var deployed = await Task.Run(() => ModActions.Enable(record, force: false), ct).ConfigureAwait(false);
                     if (!deployed.Success)
                     {
                         report.Errors.Add($"{mod.DisplayName}: 已导入，但启用失败（{deployed.Error}）");
@@ -261,25 +286,27 @@ public static class CollectionInstaller
             {
                 report.Failed++;
                 report.Errors.Add($"{mod.DisplayName}: {ex.Message}");
+                if (Ui.DownloadFallbackController.IsPremiumOnly(ex.Message))
+                {
+                    consecutivePremiumRefusals++;
+                    if (consecutivePremiumRefusals >= 2)
+                    {
+                        report.Errors.Add("当前账号无 Nexus API 直链权限（403 / Premium 限制），已提前停止以避免耗尽配额。");
+                        break;
+                    }
+                }
             }
             finally
             {
-                try
+                if (temp is not null)
                 {
-                    if (temp is not null && File.Exists(temp))
-                    {
-                        File.Delete(temp);
-                    }
-                }
-                catch
-                {
-                    // ignore
+                    ResumableDownloader.CleanupArtifacts(temp);
                 }
             }
 
             try
             {
-                await Task.Delay(120, ct);
+                await Task.Delay(120, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

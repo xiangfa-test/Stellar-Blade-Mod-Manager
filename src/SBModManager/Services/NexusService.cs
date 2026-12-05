@@ -51,7 +51,7 @@ public sealed class NexusCollection
 /// <summary>Nexus Mods API helpers: update checks, nxm:// download links and collections.</summary>
 public static class NexusService
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(2) };
+    private static HttpClient Http => HttpClients.NexusApi;
 
     private const string CollectionQuery = """
         query($slug: String!, $revision: Int) {
@@ -110,7 +110,10 @@ public static class NexusService
             throw new InvalidOperationException("Nexus GraphQL 错误: " + Truncate(errors.ToString(), 300));
         }
 
-        var data = doc.RootElement.GetProperty("data");
+        if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidOperationException($"合集「{slug}」返回数据为空。");
+        }
         if (!data.TryGetProperty("collection", out var coll) || coll.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidOperationException($"找不到合集「{slug}」，请检查链接。");
@@ -120,20 +123,28 @@ public static class NexusService
             throw new InvalidOperationException($"合集「{slug}」没有已发布的版本。");
         }
 
-        var game = coll.TryGetProperty("game", out var g) && g.TryGetProperty("domainName", out var dn)
+        var game = coll.TryGetProperty("game", out var g) && g.ValueKind == JsonValueKind.Object &&
+                   g.TryGetProperty("domainName", out var dn) && dn.ValueKind == JsonValueKind.String
             ? dn.GetString() ?? gameFromUrl
             : gameFromUrl;
-        var author = coll.TryGetProperty("user", out var u) && u.TryGetProperty("name", out var un)
+        if (string.IsNullOrWhiteSpace(game)) game = "stellarblade";
+        var author = coll.TryGetProperty("user", out var u) && u.ValueKind == JsonValueKind.Object &&
+                     u.TryGetProperty("name", out var un) && un.ValueKind == JsonValueKind.String
             ? un.GetString() ?? ""
             : "";
-        var summary = coll.TryGetProperty("summary", out var sm) ? sm.GetString() ?? "" : "";
-        var name = coll.TryGetProperty("name", out var nm) ? nm.GetString() ?? slug : slug;
+        var summary = coll.TryGetProperty("summary", out var sm) && sm.ValueKind == JsonValueKind.String
+            ? sm.GetString() ?? ""
+            : "";
+        var name = coll.TryGetProperty("name", out var nm) && nm.ValueKind == JsonValueKind.String
+            ? nm.GetString() ?? slug
+            : slug;
 
         var revisions = new List<int>();
         if (coll.TryGetProperty("revisions", out var revs) && revs.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in revs.EnumerateArray())
             {
+                if (item.ValueKind != JsonValueKind.Object) continue;
                 var number = JsonInt(item, "revisionNumber");
                 if (number > 0) revisions.Add(number);
             }
@@ -145,26 +156,32 @@ public static class NexusService
         {
             foreach (var item in files.EnumerateArray())
             {
-                if (!item.TryGetProperty("file", out var file)) continue;
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                if (!item.TryGetProperty("file", out var file) || file.ValueKind != JsonValueKind.Object) continue;
                 var modId = JsonInt(file, "modId");
                 var fileId = JsonInt(file, "fileId");
                 if (modId <= 0 || fileId <= 0) continue;
 
                 var modName = "";
-                if (file.TryGetProperty("mod", out var mod) && mod.TryGetProperty("name", out var mn))
+                if (file.TryGetProperty("mod", out var mod) && mod.ValueKind == JsonValueKind.Object &&
+                    mod.TryGetProperty("name", out var mn) && mn.ValueKind == JsonValueKind.String)
                 {
                     modName = mn.GetString() ?? "";
                 }
-                var fileName = file.TryGetProperty("name", out var fn) ? fn.GetString() ?? "" : "";
+                var fileName = file.TryGetProperty("name", out var fn) && fn.ValueKind == JsonValueKind.String
+                    ? fn.GetString() ?? ""
+                    : "";
                 mods.Add(new NexusCollectionMod
                 {
                     ModId = modId,
                     FileId = fileId,
                     ModName = string.IsNullOrWhiteSpace(modName) ? fileName : modName,
                     FileName = fileName,
-                    Version = file.TryGetProperty("version", out var v) ? v.GetString() ?? "" : "",
+                    Version = file.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String
+                        ? v.GetString() ?? ""
+                        : "",
                     SizeKb = JsonLong(file, "size"),
-                    Optional = item.TryGetProperty("optional", out var op) && op.GetBoolean(),
+                    Optional = item.TryGetProperty("optional", out var op) && op.ValueKind == JsonValueKind.True,
                     PageUrl = $"https://www.nexusmods.com/{game}/mods/{modId}",
                 });
             }
@@ -175,12 +192,12 @@ public static class NexusService
             Slug = slug,
             Name = name,
             Author = author,
-            GameDomain = string.IsNullOrWhiteSpace(game) ? "stellarblade" : game,
+            GameDomain = game,
             Summary = summary,
             RevisionNumber = JsonInt(rev, "revisionNumber"),
             ModCount = JsonInt(rev, "modCount") is var count && count > 0 ? count : mods.Count,
             TotalSize = JsonLong(rev, "totalSize"),
-            PageUrl = $"https://www.nexusmods.com/{game}/collections/{slug}",
+            PageUrl = $"https://www.nexusmods.com/games/{game}/collections/{slug}",
             Mods = mods,
             Revisions = revisions,
         };
@@ -189,7 +206,7 @@ public static class NexusService
     /// <summary>GraphQL returns some numeric fields as strings; accept both.</summary>
     private static long JsonLong(JsonElement parent, string name)
     {
-        if (!parent.TryGetProperty(name, out var value)) return 0;
+        if (parent.ValueKind != JsonValueKind.Object || !parent.TryGetProperty(name, out var value)) return 0;
         if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number)) return number;
         if (value.ValueKind == JsonValueKind.String && long.TryParse(value.GetString(), out var parsed)) return parsed;
         return 0;
@@ -201,11 +218,11 @@ public static class NexusService
         return value > int.MaxValue ? int.MaxValue : value < int.MinValue ? int.MinValue : (int)value;
     }
 
-    private static (string Slug, string Game) ParseCollectionRef(string input)
+    internal static (string Slug, string Game) ParseCollectionRef(string input)
     {
         var text = (input ?? "").Trim();
         var match = System.Text.RegularExpressions.Regex.Match(text,
-            @"nexusmods\.com/games/(?<game>[A-Za-z0-9_-]+)/collections/(?<slug>[A-Za-z0-9]+)",
+            @"nexusmods\.com/(?:games/)?(?<game>[A-Za-z0-9_-]+)/collections/(?<slug>[A-Za-z0-9]+)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (match.Success)
         {
@@ -220,21 +237,26 @@ public static class NexusService
         return (slugMatch.Groups[1].Value.ToLowerInvariant(), "stellarblade");
     }
 
-    /// <summary>Published mod name/version, used so Nexus downloads keep the page title.</summary>
+    /// <summary>Published mod name/version/picture, used so Nexus downloads keep the page title and thumbnail.</summary>
     public static async Task<(string Name, string Version, string PictureUrl)?> GetModInfoAsync(string domain, int modId,
         string apiKey, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(apiKey) || modId <= 0) return null;
 
+        (string Name, string Version, string PictureUrl)? v3Info = null;
         try
         {
-            var v3 = await NexusApiV3.GetModAsync(domain, modId, apiKey, ct).ConfigureAwait(false);
+            var v3 = await NexusApiV3.GetModAsync(domain, modId, apiKey, ct, includeFiles: false).ConfigureAwait(false);
             if (v3 is not null && !string.IsNullOrWhiteSpace(v3.Name))
             {
-                return (v3.Name, v3.Version, v3.PictureUrl);
+                v3Info = (v3.Name, v3.Version, v3.PictureUrl);
+                if (!string.IsNullOrWhiteSpace(v3.PictureUrl))
+                {
+                    return v3Info;
+                }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("v3 模组信息失败，回退 v1: " + ex.Message);
         }
@@ -244,21 +266,26 @@ public static class NexusService
             var url = $"https://api.nexusmods.com/v1/games/{Uri.EscapeDataString(domain)}/mods/{modId}.json";
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.TryAddWithoutValidation("apikey", apiKey);
-            request.Headers.UserAgent.ParseAdd("SBModManager/1.9");
             request.Headers.Accept.ParseAdd("application/json");
             using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return null;
+            if (!response.IsSuccessStatusCode) return v3Info;
             using var doc = JsonDocument.Parse(body);
             var name = GetString(doc.RootElement, "name");
             var version = GetString(doc.RootElement, "version");
             var picture = GetString(doc.RootElement, "picture_url");
+            if (v3Info is not null)
+            {
+                return (v3Info.Value.Name,
+                    string.IsNullOrWhiteSpace(v3Info.Value.Version) ? version : v3Info.Value.Version,
+                    string.IsNullOrWhiteSpace(v3Info.Value.PictureUrl) ? picture : v3Info.Value.PictureUrl);
+            }
             return string.IsNullOrWhiteSpace(name) ? null : (name, version, picture);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("获取 Nexus 模组信息失败: " + ex.Message);
-            return null;
+            return v3Info;
         }
     }
 
@@ -270,7 +297,7 @@ public static class NexusService
             var v3 = await NexusApiV3.GetFileVersionsAsync(domain, modId, apiKey, ct).ConfigureAwait(false);
             if (v3.Count > 0) return v3;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("v3 文件列表失败，回退 v1: " + ex.Message);
         }
@@ -279,7 +306,6 @@ public static class NexusService
         var url = $"https://api.nexusmods.com/v1/games/{Uri.EscapeDataString(domain)}/mods/{modId}/files.json";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("apikey", apiKey);
-        request.Headers.UserAgent.ParseAdd("SBModManager/1.1");
         request.Headers.Accept.ParseAdd("application/json");
         using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -294,16 +320,14 @@ public static class NexusService
         {
             foreach (var file in files.EnumerateArray())
             {
+                if (file.ValueKind != JsonValueKind.Object) continue;
                 result.Add(new NexusFileInfo
                 {
-                    FileId = file.TryGetProperty("file_id", out var id) &&
-                             id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var fileId)
-                        ? fileId
-                        : 0,
+                    FileId = JsonInt(file, "file_id"),
                     Name = GetString(file, "name"),
                     Version = GetString(file, "version"),
                     Category = GetString(file, "category_name"),
-                    UploadedTimestamp = file.TryGetProperty("uploaded_timestamp", out var ts) ? ts.GetInt64() : 0,
+                    UploadedTimestamp = JsonLong(file, "uploaded_timestamp"),
                 });
             }
         }

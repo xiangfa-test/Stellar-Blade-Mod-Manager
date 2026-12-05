@@ -46,6 +46,7 @@ public static class Ue4ssConfig
         var modsDir = Path.Combine(gameDir, "SB", "Binaries", "Win64", "ue4ss", "Mods");
         if (!Directory.Exists(modsDir)) return;
 
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in deployedFiles)
         {
             var match = ModFolderPattern.Match(file.Replace('/', '\\'));
@@ -53,8 +54,12 @@ public static class Ue4ssConfig
             var name = match.Groups["name"].Value;
             if (!string.IsNullOrWhiteSpace(name))
             {
-                SetEntry(modsDir, name, enabled);
+                names.Add(name);
             }
+        }
+        foreach (var name in names)
+        {
+            SetEntry(modsDir, name, enabled);
         }
     }
 
@@ -90,8 +95,14 @@ public static class Ue4ssConfig
             JsonArray array;
             if (File.Exists(jsonPath))
             {
-                var parsed = JsonNode.Parse(File.ReadAllText(jsonPath), documentOptions: JsonOptions);
-                array = parsed as JsonArray ?? new JsonArray();
+                var parsed = JsonNode.Parse(FileSafe.ReadAllTextWithRetry(jsonPath), documentOptions: JsonOptions);
+                if (parsed is not JsonArray parsedArray)
+                {
+                    Log.Warn("UE4SS mods.json 根节点不是 JSON 数组，跳过覆盖: " + jsonPath);
+                    UpdateModsTxt(modsDir, modName, enabled);
+                    return;
+                }
+                array = parsedArray;
             }
             else
             {
@@ -102,7 +113,9 @@ public static class Ue4ssConfig
             foreach (var node in array)
             {
                 if (node is JsonObject obj &&
-                    string.Equals(obj["mod_name"]?.GetValue<string>(), modName, StringComparison.OrdinalIgnoreCase))
+                    obj["mod_name"] is JsonValue val &&
+                    val.TryGetValue<string>(out var existingName) &&
+                    string.Equals(existingName, modName, StringComparison.OrdinalIgnoreCase))
                 {
                     entry = obj;
                     break;
@@ -154,13 +167,19 @@ public static class Ue4ssConfig
             var lines = File.ReadAllLines(txtPath).ToList();
             var flag = enabled ? "1" : "0";
             var found = false;
+            var changed = false;
             for (var i = 0; i < lines.Count; i++)
             {
                 var parts = lines[i].Split(':', 2);
                 if (parts.Length == 2 &&
                     parts[0].Trim().Equals(modName, StringComparison.OrdinalIgnoreCase))
                 {
-                    lines[i] = $"{modName} : {flag}";
+                    var updated = $"{modName} : {flag}";
+                    if (!string.Equals(lines[i], updated, StringComparison.Ordinal))
+                    {
+                        lines[i] = updated;
+                        changed = true;
+                    }
                     found = true;
                     break;
                 }
@@ -168,10 +187,18 @@ public static class Ue4ssConfig
 
             if (!found && enabled)
             {
-                lines.Add($"{modName} : 1");
+                var keybindsIdx = lines.FindIndex(l =>
+                    l.Split(':', 2)[0].Trim().Equals("Keybinds", StringComparison.OrdinalIgnoreCase));
+                var newLine = $"{modName} : 1";
+                if (keybindsIdx >= 0) lines.Insert(keybindsIdx, newLine);
+                else lines.Add(newLine);
+                changed = true;
             }
 
-            FileSafe.WriteAllLines(txtPath, lines);
+            if (changed)
+            {
+                FileSafe.WriteAllLines(txtPath, lines);
+            }
         }
         catch (Exception ex)
         {

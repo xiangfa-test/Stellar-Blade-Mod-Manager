@@ -76,7 +76,7 @@ public sealed partial class ModsPage
             }
 
             await GitHubService.DownloadAsync(uri, downloaded);
-            var result = ModImporter.ImportArchive(downloaded);
+            var result = await ModImporter.ImportArchiveAsync(downloaded, null);
             if (result.Mod is null)
             {
                 ShowMessage(InfoBarSeverity.Error, Localization.T("导入失败"), result.Error ?? Localization.T("未知错误"));
@@ -133,7 +133,7 @@ public sealed partial class ModsPage
         finally
         {
             SetBusy(false);
-            try { if (File.Exists(downloaded)) File.Delete(downloaded); } catch { /* ignore */ }
+            ResumableDownloader.CleanupArtifacts(downloaded);
         }
     }
 

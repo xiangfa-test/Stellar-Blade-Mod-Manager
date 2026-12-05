@@ -35,7 +35,7 @@ public sealed class NexusModDetail
 
 public static class NexusDetailService
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(2) };
+    private static HttpClient Http => HttpClients.NexusApi;
 
     public static async Task<NexusModDetail?> GetAsync(string domain, int modId, string apiKey,
         CancellationToken ct = default)
@@ -49,7 +49,7 @@ public static class NexusDetailService
                 return v3;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("v3 模组详情失败，回退 v1: " + ex.Message);
         }
@@ -59,7 +59,6 @@ public static class NexusDetailService
             var url = $"https://api.nexusmods.com/v1/games/{Uri.EscapeDataString(domain)}/mods/{modId}.json";
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.TryAddWithoutValidation("apikey", apiKey);
-            request.Headers.UserAgent.ParseAdd("SBModManager/1.11");
             request.Headers.Accept.ParseAdd("application/json");
             using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -102,7 +101,7 @@ public static class NexusDetailService
                 Files = files.OrderByDescending(f => f.UploadedTimestamp).ToList(),
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log.Warn("获取 N 网模组详情失败: " + ex.Message);
             return null;
@@ -110,17 +109,23 @@ public static class NexusDetailService
     }
 
     private static string GetString(JsonElement element, string property)
-        => element.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String
+        => element.ValueKind == JsonValueKind.Object &&
+           element.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() ?? ""
             : "";
 
     private static int GetInt(JsonElement element, string property)
-        => element.TryGetProperty(property, out var v) && v.TryGetInt32(out var value) ? value : 0;
-
-    private static long GetLong(JsonElement element, string property)
     {
-        if (!element.TryGetProperty(property, out var v)) return 0;
-        if (v.TryGetInt64(out var value)) return value;
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(property, out var v)) return 0;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var value)) return value;
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var parsed)) return parsed;
+        return 0;
+    }
+
+    internal static long GetLong(JsonElement element, string property)
+    {
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(property, out var v)) return 0;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var value)) return value;
         if (v.ValueKind == JsonValueKind.String && long.TryParse(v.GetString(), out var parsed)) return parsed;
         return 0;
     }
