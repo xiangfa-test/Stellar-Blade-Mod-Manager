@@ -50,20 +50,18 @@ public sealed partial class ModsPage
             ? item.Record.PreviewImages
             : (string.IsNullOrWhiteSpace(item.Record.PreviewImage) ? new List<string>() : new List<string> { item.Record.PreviewImage });
         PreviewMoreButton.Visibility = previews.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        if (previews.Count > 0)
+        if (previews.Count > 0 &&
+            PathGuard.TryCombineUnderRoot(item.Record.ModDir, previews[0], out var previewPath) &&
+            File.Exists(previewPath))
         {
-            var previewPath = Path.Combine(item.Record.ModDir, previews[0]);
-            if (File.Exists(previewPath))
+            try
             {
-                try
-                {
-                    DetailPreview.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(previewPath));
-                    DetailPreview.Visibility = Visibility.Visible;
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("加载预览图失败: " + ex.Message);
-                }
+                DetailPreview.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(previewPath));
+                DetailPreview.Visibility = Visibility.Visible;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("加载预览图失败: " + ex.Message);
             }
         }
         DetailTargetsText.Text = string.Join(Environment.NewLine, item.TargetPaths);
@@ -93,12 +91,11 @@ public sealed partial class ModsPage
         NexusPageButton.Visibility = item.Record.NexusModId is > 0 ? Visibility.Visible : Visibility.Collapsed;
         DetailNexusThumb.Source = null;
         DetailNexusThumb.Visibility = Visibility.Collapsed;
-        if (!string.IsNullOrWhiteSpace(item.Record.NexusThumbnailUrl))
+        if (Ui.SafeUri.TryCreateHttp(item.Record.NexusThumbnailUrl, out var thumbUri))
         {
             try
             {
-                DetailNexusThumb.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(
-                    new Uri(item.Record.NexusThumbnailUrl));
+                DetailNexusThumb.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(thumbUri);
                 DetailNexusThumb.Visibility = Visibility.Visible;
             }
             catch (Exception ex)
@@ -410,8 +407,9 @@ public sealed partial class ModsPage
             ? item.Record.PreviewImages
             : (string.IsNullOrWhiteSpace(item.Record.PreviewImage) ? new List<string>() : new List<string> { item.Record.PreviewImage });
         var paths = previews
-            .Select(rel => Path.Combine(item.Record.ModDir, rel))
-            .Where(File.Exists)
+            .Select(rel => PathGuard.TryCombineUnderRoot(item.Record.ModDir, rel, out var full) ? full : null)
+            .Where(p => p is not null && File.Exists(p))
+            .Select(p => p!)
             .ToList();
         if (paths.Count == 0) return;
 

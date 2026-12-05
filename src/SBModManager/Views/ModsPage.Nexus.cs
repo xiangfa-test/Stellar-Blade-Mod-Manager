@@ -21,7 +21,7 @@ public sealed partial class ModsPage
         if (ModList.SelectedItem is not ModItem item) return;
         var url = item.Record.NexusPageUrl;
         if (string.IsNullOrWhiteSpace(url)) return;
-        await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+        await Ui.SafeUri.LaunchHttpAsync(url);
         }
         catch (Exception ex)
         {
@@ -154,7 +154,7 @@ public sealed partial class ModsPage
         };
         if (await Ui.Dialogs.ShowAsync(dialog, XamlRoot) == ContentDialogResult.Primary)
         {
-            await Launcher.LaunchUriAsync(new Uri(fallbackUrl));
+            await Ui.SafeUri.LaunchHttpAsync(fallbackUrl);
         }
     }
 
@@ -348,7 +348,7 @@ public sealed partial class ModsPage
             }
             else if (result == ContentDialogResult.Secondary)
             {
-                await Launcher.LaunchUriAsync(new Uri(collection.PageUrl));
+                await Ui.SafeUri.LaunchHttpAsync(collection.PageUrl);
             }
             return;
         }

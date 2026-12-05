@@ -25,12 +25,17 @@ public static class ModStore
                 if (!File.Exists(meta)) continue;
                 try
                 {
-                    var record = JsonSerializer.Deserialize<ModRecord>(File.ReadAllText(meta), JsonOptions);
+                    var record = JsonSerializer.Deserialize<ModRecord>(FileSafe.ReadAllTextWithRetry(meta), JsonOptions);
                     if (record is not null)
                     {
                         // ModDir is derived from Id, so a drifted Id would point the record at a
                         // folder that no longer exists and deploying it would fail confusingly.
                         var folderId = Path.GetFileName(dir);
+                        if (!PathGuard.IsSafeSegment(folderId))
+                        {
+                            Log.Warn($"跳过非法模组目录名: {dir}");
+                            continue;
+                        }
                         if (string.IsNullOrWhiteSpace(record.Id) ||
                             !string.Equals(record.Id, folderId, StringComparison.OrdinalIgnoreCase))
                         {
@@ -63,8 +68,13 @@ public static class ModStore
 
     public static void Save(ModRecord record)
     {
-        Directory.CreateDirectory(record.ModDir);
-        FileSafe.WriteAllText(Path.Combine(record.ModDir, MetaFileName),
+        if (!PathGuard.IsSafeSegment(record.Id))
+        {
+            throw new InvalidOperationException("非法模组 Id: " + record.Id);
+        }
+        var modDir = PathGuard.EnsureUnderRoot(AppPaths.ModsRoot, record.ModDir, "ModStore.Save");
+        Directory.CreateDirectory(modDir);
+        FileSafe.WriteAllText(Path.Combine(modDir, MetaFileName),
             JsonSerializer.Serialize(record, JsonOptions));
     }
 
@@ -73,9 +83,14 @@ public static class ModStore
     {
         try
         {
-            if (Directory.Exists(record.ModDir))
+            if (!PathGuard.IsSafeSegment(record.Id))
             {
-                Directory.Delete(record.ModDir, recursive: true);
+                throw new InvalidOperationException("拒绝删除非法模组 Id: " + record.Id);
+            }
+            var modDir = PathGuard.EnsureUnderRoot(AppPaths.ModsRoot, record.ModDir, "ModStore.Delete");
+            if (Directory.Exists(modDir))
+            {
+                FileSafe.DeleteDirectoryForce(modDir);
             }
             Log.Info($"已从库中删除模组: {record.Name}");
         }
@@ -87,5 +102,6 @@ public static class ModStore
     }
 
     public static bool HasFilesOnDisk(ModRecord record)
-        => record.Files.All(f => File.Exists(Path.Combine(record.ModDir, f)));
+        => PathGuard.IsSafeSegment(record.Id) &&
+           record.Files.All(f => PathGuard.TryCombineUnderRoot(record.ModDir, f, out var full) && File.Exists(full));
 }

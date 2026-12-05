@@ -12,12 +12,21 @@ namespace SBModManager.Ui;
 /// </summary>
 public static class MarkdownRenderer
 {
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly Regex ImagePattern = new(@"^!\[[^\]]*\]\(([^)]+)\)$", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex HeadingPattern = new(@"^(#{1,4})\s+(.*)$", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex BulletPattern = new(@"^\s*[-*+]\s+(.*)$", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex NumberedPattern = new(@"^\s*(\d+)[.)]\s+(.*)$", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex InlinePattern = new(
+        @"\*\*(?<bold>.+?)\*\*|__(?<bold2>.+?)__|`(?<code>[^`]+)`|\*(?<italic>[^*]+)\*|_(?<italic2>[^_]+)_|\[(?<linkText>[^\]]+)\]\((?<url>[^)]+)\)",
+        RegexOptions.Compiled, RegexTimeout);
+
     public static UIElement Render(string markdown)
     {
         var panel = new StackPanel { Spacing = 6 };
         if (string.IsNullOrWhiteSpace(markdown))
         {
-            panel.Children.Add(new TextBlock { Text = "（没有说明）", Opacity = 0.6 });
+            panel.Children.Add(new TextBlock { Text = Services.Localization.T("（没有说明）"), Opacity = 0.6 });
             return panel;
         }
 
@@ -75,22 +84,29 @@ public static class MarkdownRenderer
                 continue;
             }
 
-            var image = Regex.Match(line, @"^!\[[^\]]*\]\(([^)]+)\)$");
-            if (image.Success && Uri.TryCreate(image.Groups[1].Value, UriKind.Absolute, out var imageUri))
+            var image = SafeMatch(ImagePattern, line);
+            if (image.Success && SafeUri.TryCreateHttp(image.Groups[1].Value, out var imageUri))
             {
                 FlushParagraph();
-                panel.Children.Add(new Image
+                try
                 {
-                    Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(imageUri),
-                    Stretch = Stretch.Uniform,
-                    MaxHeight = 420,
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                    Margin = new Thickness(0, 4, 0, 4),
-                });
+                    panel.Children.Add(new Image
+                    {
+                        Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(imageUri),
+                        Stretch = Stretch.Uniform,
+                        MaxHeight = 420,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Margin = new Thickness(0, 4, 0, 4),
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Services.Log.Warn("渲染说明图片失败: " + ex.Message);
+                }
                 continue;
             }
 
-            var heading = Regex.Match(line, "^(#{1,4})\\s+(.*)$");
+            var heading = SafeMatch(HeadingPattern, line);
             if (heading.Success)
             {
                 FlushParagraph();
@@ -105,7 +121,7 @@ public static class MarkdownRenderer
                 continue;
             }
 
-            var bullet = Regex.Match(line, "^\\s*[-*+]\\s+(.*)$");
+            var bullet = SafeMatch(BulletPattern, line);
             if (bullet.Success)
             {
                 FlushParagraph();
@@ -113,7 +129,7 @@ public static class MarkdownRenderer
                 continue;
             }
 
-            var numbered = Regex.Match(line, "^\\s*(\\d+)[.)]\\s+(.*)$");
+            var numbered = SafeMatch(NumberedPattern, line);
             if (numbered.Success)
             {
                 FlushParagraph();
@@ -151,11 +167,19 @@ public static class MarkdownRenderer
     private static Paragraph BuildParagraph(string text)
     {
         var paragraph = new Paragraph();
-        var pattern = new Regex(
-            "\\*\\*(?<bold>.+?)\\*\\*|__(?<bold2>.+?)__|`(?<code>[^`]+)`|\\*(?<italic>[^*]+)\\*|_(?<italic2>[^_]+)_|\\[(?<linkText>[^\\]]+)\\]\\((?<url>[^)]+)\\)");
         var index = 0;
+        MatchCollection matches;
+        try
+        {
+            matches = InlinePattern.Matches(text);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            paragraph.Inlines.Add(new Run { Text = text });
+            return paragraph;
+        }
 
-        foreach (Match match in pattern.Matches(text))
+        foreach (Match match in matches)
         {
             if (match.Index > index)
             {
@@ -188,13 +212,17 @@ public static class MarkdownRenderer
             }
             else if (match.Groups["linkText"].Success)
             {
-                var hyperlink = new Hyperlink();
-                if (Uri.TryCreate(match.Groups["url"].Value, UriKind.Absolute, out var uri))
+                var linkText = match.Groups["linkText"].Value;
+                if (SafeUri.TryCreateHttp(match.Groups["url"].Value, out var uri))
                 {
-                    hyperlink.NavigateUri = uri;
+                    var hyperlink = new Hyperlink { NavigateUri = uri };
+                    hyperlink.Inlines.Add(new Run { Text = linkText });
+                    paragraph.Inlines.Add(hyperlink);
                 }
-                hyperlink.Inlines.Add(new Run { Text = match.Groups["linkText"].Value });
-                paragraph.Inlines.Add(hyperlink);
+                else
+                {
+                    paragraph.Inlines.Add(new Run { Text = linkText });
+                }
             }
 
             index = match.Index + match.Length;
@@ -206,6 +234,18 @@ public static class MarkdownRenderer
         }
 
         return paragraph;
+    }
+
+    private static Match SafeMatch(Regex pattern, string input)
+    {
+        try
+        {
+            return pattern.Match(input);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return Match.Empty;
+        }
     }
 
     private static string StripInline(string text)

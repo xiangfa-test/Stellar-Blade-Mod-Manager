@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace SBModManager.Services;
 
@@ -15,7 +16,66 @@ public static class FileSafe
     /// <summary>UTF-8 without BOM, matching what File.WriteAllText used before.</summary>
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
+    private static readonly Regex TempFilePattern = new(
+        @"\.tmp-[0-9a-f]{8}$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private const int MaxAttempts = 5;
+
+    /// <summary>Clear the ReadOnly attribute before overwriting or deleting a file.</summary>
+    public static void ClearReadOnly(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            var attrs = File.GetAttributes(path);
+            if (attrs.HasFlag(FileAttributes.ReadOnly))
+            {
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch
+        {
+            // caller will handle any subsequent I/O error
+        }
+    }
+
+    /// <summary>Delete a single file, stripping ReadOnly first.</summary>
+    public static void DeleteFileForce(string path)
+    {
+        if (!File.Exists(path)) return;
+        ClearReadOnly(path);
+        File.Delete(path);
+    }
+
+    /// <summary>Recursively delete a directory, clearing ReadOnly attributes on all files first.</summary>
+    public static void DeleteDirectoryForce(string directory)
+    {
+        if (!Directory.Exists(directory)) return;
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            ClearReadOnly(file);
+        }
+        Directory.Delete(directory, recursive: true);
+    }
+
+    /// <summary>Read a text file with short backoff retries for transient AV/indexer sharing locks.</summary>
+    public static string ReadAllTextWithRetry(string path, int maxAttempts = MaxAttempts)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                return reader.ReadToEnd();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < maxAttempts)
+            {
+                Thread.Sleep(40 * attempt);
+            }
+        }
+    }
 
     /// <summary>
     /// Write <paramref name="contents"/> to <paramref name="path"/> atomically.
@@ -75,6 +135,7 @@ public static class FileSafe
                     return;
                 }
 
+                ClearReadOnly(target);
                 try
                 {
                     // Atomic on NTFS: either the old or the new file stays in place.
@@ -98,7 +159,7 @@ public static class FileSafe
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            DeleteFileForce(path);
         }
         catch
         {
@@ -108,7 +169,8 @@ public static class FileSafe
 
     /// <summary>
     /// Remove temp files left behind when a previous run was killed mid-save.
-    /// Only touches its own <c>*.tmp-????????</c> pattern and only files older than an hour.
+    /// Only touches our exact <c>*.tmp-???????? </c> hex suffix (excluding user mod payloads and
+    /// game-file backups) and only files older than <paramref name="olderThan"/>.
     /// </summary>
     public static int CleanupStale(string root, TimeSpan? olderThan = null)
     {
@@ -117,12 +179,32 @@ public static class FileSafe
         {
             if (!Directory.Exists(root)) return 0;
             var cutoff = DateTime.UtcNow - (olderThan ?? TimeSpan.FromHours(1));
-            foreach (var file in Directory.EnumerateFiles(root, "*.tmp-*", SearchOption.AllDirectories))
+            var backupsRoot = Path.GetFullPath(Path.Combine(root, "backups")).TrimEnd('\\') + '\\';
+            var modsRoot = Path.GetFullPath(Path.Combine(root, "mods")).TrimEnd('\\') + '\\';
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+            };
+
+            foreach (var file in Directory.EnumerateFiles(root, "*.tmp-*", options))
             {
                 try
                 {
-                    if (File.GetLastWriteTimeUtc(file) > cutoff) continue;
-                    File.Delete(file);
+                    var name = Path.GetFileName(file);
+                    if (!TempFilePattern.IsMatch(name)) continue;
+
+                    var full = Path.GetFullPath(file);
+                    if (full.StartsWith(backupsRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (full.StartsWith(modsRoot, StringComparison.OrdinalIgnoreCase) &&
+                        !name.StartsWith(ModStore.MetaFileName + ".tmp-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Never touch arbitrary payload files inside imported mod directories.
+                        continue;
+                    }
+
+                    if (File.GetLastWriteTimeUtc(full) > cutoff) continue;
+                    DeleteFileForce(full);
                     removed++;
                 }
                 catch

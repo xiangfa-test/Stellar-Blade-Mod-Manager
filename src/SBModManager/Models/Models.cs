@@ -213,6 +213,13 @@ public sealed class AppConfig
 public sealed class DeployState
 {
     public Dictionary<string, DeployedMod> Mods { get; set; } = new();
+
+    /// <summary>
+    /// Target path -> backup path for original game files overwritten by any enabled mod.
+    /// Indexed by target rather than a single mod id so disabling the earliest overlapping mod
+    /// (e.g. during RedeployAll) never drops the backup before the last overlapping mod disables.
+    /// </summary>
+    public Dictionary<string, string> VanillaBackups { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class DeployedMod

@@ -122,7 +122,7 @@ public sealed partial class NexusDetailPage : Page
                     heroUrl = info.Value.PictureUrl;
                 }
             }
-            if (Uri.TryCreate(heroUrl, UriKind.Absolute, out var picture))
+            if (SafeUri.TryCreateHttp(heroUrl, out var picture))
             {
                 HeroImage.Source = new BitmapImage(picture);
             }
@@ -172,8 +172,7 @@ public sealed partial class NexusDetailPage : Page
     {
         try
         {
-        await Windows.System.Launcher.LaunchUriAsync(
-            new Uri($"https://www.nexusmods.com/{_domain}/mods/{_modId}"));
+        await SafeUri.LaunchHttpAsync($"https://www.nexusmods.com/{Uri.EscapeDataString(_domain)}/mods/{_modId}");
         }
         catch (Exception ex)
         {
@@ -232,7 +231,7 @@ public sealed partial class NexusDetailPage : Page
     private void OpenFallback(string url)
     {
         _fallback ??= new DownloadFallbackController(DownloadFallbackBar,
-            target => UiTask.Safe(Windows.System.Launcher.LaunchUriAsync(new Uri(target))));
+            target => UiTask.Safe(() => SafeUri.LaunchHttpAsync(target)));
         _fallback.Show(url);
     }
 

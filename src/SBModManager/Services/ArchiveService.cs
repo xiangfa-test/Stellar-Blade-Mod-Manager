@@ -54,6 +54,55 @@ public static class ArchiveService
         return null;
     }
 
+    /// <summary>Thrown when an archive violates path-traversal or decompression-bomb limits.</summary>
+    private sealed class ArchiveSecurityException(string message) : Exception(message);
+
+    /// <summary>
+    /// Safely extract a ZIP archive with path-traversal protection and cumulative byte/entry limits.
+    /// Never falls back to external tools. Throws <see cref="InvalidOperationException"/> on violation.
+    /// </summary>
+    public static void ExtractZipSafe(string zipPath, string destDir, long maxBytes = MaxTotalBytes, int maxEntries = MaxEntries)
+    {
+        Directory.CreateDirectory(destDir);
+        var limitError = EnsureZipWithinLimits(zipPath, maxBytes, maxEntries);
+        if (limitError is not null)
+        {
+            throw new InvalidOperationException(limitError);
+        }
+
+        var destFull = NormalizeDest(destDir);
+        using var zip = ZipFile.OpenRead(zipPath);
+        var count = 0;
+        long totalBytes = 0;
+        foreach (var entry in zip.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.FullName) ||
+                entry.FullName.EndsWith('/') ||
+                entry.FullName.EndsWith('\\'))
+            {
+                continue;
+            }
+
+            var target = CombineSafe(destFull, entry.FullName);
+            if (target is null)
+            {
+                throw new ArchiveSecurityException("压缩包包含非法路径: " + entry.FullName);
+            }
+
+            count++;
+            if (count > maxEntries)
+            {
+                throw new ArchiveSecurityException($"压缩包条目过多（超过 {maxEntries}），已取消解压。");
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            FileSafe.ClearReadOnly(target);
+            using var input = entry.Open();
+            using var output = File.Create(target);
+            CopyLimited(input, output, ref totalBytes, maxBytes);
+        }
+    }
+
     /// <summary>Extract an archive into destDir. Returns an error message or null.</summary>
     public static string? Extract(string archive, string destDir)
     {
@@ -61,7 +110,7 @@ public static class ArchiveService
         var ext = Path.GetExtension(archive).ToLowerInvariant();
         var errors = new List<string>();
 
-        // Fast path: the framework's own ZIP implementation.
+        // Fast path: the framework's own ZIP implementation with live byte & traversal enforcement.
         if (ext == ".zip")
         {
             var limitError = EnsureZipWithinLimits(archive);
@@ -73,8 +122,13 @@ public static class ArchiveService
 
             try
             {
-                ZipFile.ExtractToDirectory(archive, destDir, overwriteFiles: true);
+                ExtractZipSafe(archive, destDir);
                 return null;
+            }
+            catch (ArchiveSecurityException secEx)
+            {
+                Log.Warn($"拒绝解压 {Path.GetFileName(archive)}: {secEx.Message}");
+                return secEx.Message;
             }
             catch (Exception ex)
             {
@@ -84,7 +138,18 @@ public static class ArchiveService
         }
 
         // Built-in 7z/RAR/ZIP engine (SharpCompress): no external 7-Zip installation needed.
-        var builtinError = ExtractBuiltin(archive, destDir);
+        string? builtinError;
+        try
+        {
+            builtinError = ExtractBuiltin(archive, destDir);
+        }
+        catch (ArchiveSecurityException secEx)
+        {
+            // Security rejections (Zip-Slip / decompression bomb) must NEVER fall back to 7z/Bandizip.
+            Log.Warn($"拒绝解压 {Path.GetFileName(archive)}: {secEx.Message}");
+            return secEx.Message;
+        }
+
         if (builtinError is null)
         {
             Log.Info($"内置解压完成: {Path.GetFileName(archive)}");
@@ -113,6 +178,7 @@ public static class ArchiveService
             {
                 psi.ArgumentList.Add("x");
                 psi.ArgumentList.Add("-y");
+                psi.ArgumentList.Add("-p:");
                 psi.ArgumentList.Add("-o:" + destDir);
                 psi.ArgumentList.Add(archive);
             }
@@ -120,7 +186,9 @@ public static class ArchiveService
             {
                 psi.ArgumentList.Add("x");
                 psi.ArgumentList.Add("-y");
+                psi.ArgumentList.Add("-p");
                 psi.ArgumentList.Add("-o" + destDir);
+                psi.ArgumentList.Add("--");
                 psi.ArgumentList.Add(archive);
             }
 
@@ -149,18 +217,24 @@ public static class ArchiveService
         }
     }
 
-    /// <summary>
-    /// Extract with the bundled SharpCompress engine (7z, rar, zip and others).
-    /// Tries random-access archives first (required for 7z), then the streaming reader,
-    /// and rejects path traversal in both cases.
-    /// </summary>
-    private static string? ExtractBuiltin(string archive, string destDir)
+    private static string NormalizeDest(string destDir)
     {
         var destFull = Path.GetFullPath(destDir);
         if (!destFull.EndsWith(Path.DirectorySeparatorChar))
         {
             destFull += Path.DirectorySeparatorChar;
         }
+        return destFull;
+    }
+
+    /// <summary>
+    /// Extract with the bundled SharpCompress engine (7z, rar, zip and others).
+    /// Tries random-access archives first (required for 7z), then the streaming reader,
+    /// and rejects path traversal and decompression bombs in both cases without fallback.
+    /// </summary>
+    private static string? ExtractBuiltin(string archive, string destDir)
+    {
+        var destFull = NormalizeDest(destDir);
 
         var archiveError = TryExtractArchive(archive, destFull);
         if (archiveError is null)
@@ -186,24 +260,37 @@ public static class ArchiveService
             using var stream = File.OpenRead(archive);
             using var archiveObj = ArchiveFactory.OpenArchive(stream, new ReaderOptions());
             var count = 0;
+            long totalBytes = 0;
             foreach (var entry in archiveObj.Entries)
             {
                 if (entry.IsDirectory || string.IsNullOrEmpty(entry.Key)) continue;
 
                 var target = CombineSafe(destFull, entry.Key);
-                if (target is null) return "压缩包包含非法路径: " + entry.Key;
+                if (target is null)
+                {
+                    throw new ArchiveSecurityException("压缩包包含非法路径: " + entry.Key);
+                }
+
+                count++;
+                if (count > MaxEntries)
+                {
+                    throw new ArchiveSecurityException($"压缩包条目过多（超过 {MaxEntries}），已取消解压。");
+                }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                FileSafe.ClearReadOnly(target);
                 using (var input = entry.OpenEntryStream())
                 using (var output = File.Create(target))
                 {
-                    CopyLimited(input, output);
+                    CopyLimited(input, output, ref totalBytes, MaxTotalBytes);
                 }
-                count++;
-                if (count > MaxEntries) return $"压缩包条目过多（超过 {MaxEntries}），已取消解压。";
             }
 
             return count == 0 ? "压缩包内没有文件。" : null;
+        }
+        catch (ArchiveSecurityException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -218,25 +305,38 @@ public static class ArchiveService
             using var stream = File.OpenRead(archive);
             using var reader = ReaderFactory.OpenReader(stream, new ReaderOptions());
             var count = 0;
+            long totalBytes = 0;
             while (reader.MoveToNextEntry())
             {
                 var entry = reader.Entry;
                 if (entry.IsDirectory || string.IsNullOrEmpty(entry.Key)) continue;
 
                 var target = CombineSafe(destFull, entry.Key);
-                if (target is null) return "压缩包包含非法路径: " + entry.Key;
+                if (target is null)
+                {
+                    throw new ArchiveSecurityException("压缩包包含非法路径: " + entry.Key);
+                }
+
+                count++;
+                if (count > MaxEntries)
+                {
+                    throw new ArchiveSecurityException($"压缩包条目过多（超过 {MaxEntries}），已取消解压。");
+                }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                FileSafe.ClearReadOnly(target);
                 using (var input = reader.OpenEntryStream())
                 using (var output = File.Create(target))
                 {
-                    CopyLimited(input, output);
+                    CopyLimited(input, output, ref totalBytes, MaxTotalBytes);
                 }
-                count++;
-                if (count > MaxEntries) return $"压缩包条目过多（超过 {MaxEntries}），已取消解压。";
             }
 
             return count == 0 ? "压缩包内没有文件。" : null;
+        }
+        catch (ArchiveSecurityException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -249,7 +349,7 @@ public static class ArchiveService
     /// Cheap pre-flight for ZIP files: reject archives whose entry count or total uncompressed
     /// size suggests a decompression bomb. Returns an error message, or null when it looks sane.
     /// </summary>
-    public static string? EnsureZipWithinLimits(string archive)
+    public static string? EnsureZipWithinLimits(string archive, long maxBytes = MaxTotalBytes, int maxEntries = MaxEntries)
     {
         try
         {
@@ -259,9 +359,17 @@ public static class ArchiveService
             foreach (var entry in zip.Entries)
             {
                 count++;
-                total += entry.Length;
-                if (count > MaxEntries) return $"压缩包条目过多（超过 {MaxEntries}），已取消解压。";
-                if (total > MaxTotalBytes) return "压缩包解压后体积过大，已取消解压。";
+                if (count > maxEntries) return $"压缩包条目过多（超过 {maxEntries}），已取消解压。";
+                if (entry.Length < 0) return "压缩包解压后体积异常，已取消解压。";
+                try
+                {
+                    total = checked(total + entry.Length);
+                }
+                catch (OverflowException)
+                {
+                    return "压缩包解压后体积过大，已取消解压。";
+                }
+                if (total > maxBytes) return "压缩包解压后体积过大，已取消解压。";
             }
         }
         catch (Exception ex)
@@ -272,18 +380,17 @@ public static class ArchiveService
         return null;
     }
 
-    /// <summary>Copy while counting, so a bomb cannot fill the disk before we notice.</summary>
-    private static void CopyLimited(Stream input, Stream output)
+    /// <summary>Copy while counting cumulative archive bytes, so multi-file bombs cannot fill the disk.</summary>
+    private static void CopyLimited(Stream input, Stream output, ref long totalBytes, long maxBytes)
     {
         var buffer = new byte[81920];
-        long total = 0;
         int read;
         while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
         {
-            total += read;
-            if (total > MaxTotalBytes)
+            totalBytes += read;
+            if (totalBytes > maxBytes)
             {
-                throw new InvalidOperationException("压缩包解压后体积过大，已取消解压。");
+                throw new ArchiveSecurityException("压缩包解压后体积过大，已取消解压。");
             }
             output.Write(buffer, 0, read);
         }

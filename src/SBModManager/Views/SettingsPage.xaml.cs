@@ -426,7 +426,7 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
         {
             url = $"https://github.com/{AppUpdater.Repository}/releases/latest";
         }
-        await Launcher.LaunchUriAsync(new Uri(url));
+        await Ui.SafeUri.LaunchHttpAsync(url);
         }
         catch (Exception ex)
         {

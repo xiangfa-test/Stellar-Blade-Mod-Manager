@@ -172,10 +172,10 @@ public sealed partial class NexusPage : Page
 
     private static BitmapImage? TryImage(string url)
     {
-        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (!SafeUri.TryCreateHttp(url, out var uri)) return null;
         try
         {
-            return new BitmapImage(new Uri(url));
+            return new BitmapImage(uri);
         }
         catch
         {
@@ -288,7 +288,7 @@ public sealed partial class NexusPage : Page
     private void OpenFallback(string url)
     {
         _fallback ??= new DownloadFallbackController(DownloadFallbackBar,
-            target => UiTask.Safe(Windows.System.Launcher.LaunchUriAsync(new Uri(target))));
+            target => UiTask.Safe(() => SafeUri.LaunchHttpAsync(target)));
         _fallback.Show(url);
     }
 

@@ -380,15 +380,15 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
 
     private async void OpenPage_Click(object sender, RoutedEventArgs e)
     {
-        var url = _collection?.PageUrl;
-        if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(UrlBox.Text))
-        {
-            url = UrlBox.Text.Trim();
-        }
-        if (string.IsNullOrWhiteSpace(url)) return;
         try
         {
-            await Launcher.LaunchUriAsync(new Uri(url));
+            var url = _collection?.PageUrl;
+            if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(UrlBox.Text))
+            {
+                url = UrlBox.Text.Trim();
+            }
+            if (string.IsNullOrWhiteSpace(url)) return;
+            await SafeUri.LaunchHttpAsync(url);
         }
         catch (Exception ex)
         {
