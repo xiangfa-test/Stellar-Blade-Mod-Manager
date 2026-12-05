@@ -36,8 +36,9 @@ public static class NexusApiV3
             },
             pagination = new
             {
+                type = "page",
                 page,
-                page_size = Math.Clamp(pageSize, 1, 100),
+                page_size = Math.Clamp(pageSize, 1, 50),
             },
         };
 

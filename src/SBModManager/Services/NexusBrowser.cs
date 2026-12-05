@@ -43,7 +43,7 @@ public static class NexusBrowser
 
         // v3 search is public and paginated; pull pages until we have enough (or the server runs out).
         var result = new List<NexusModSummary>();
-        var pageSize = Math.Clamp(count, 20, 100);
+        var pageSize = Math.Clamp(count, 20, 50);
         var pages = string.IsNullOrWhiteSpace(search)
             ? (int)Math.Ceiling(count / (double)pageSize)
             : 3;
