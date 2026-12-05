@@ -411,5 +411,25 @@ public static partial class SelfTest
             AppServices.State.SaveConfig();
             AppServices.State.ReloadLibrary();
         }
+
+        // ------------------------------------------------------------ 12. ToggleBinding virtualization guard
+        var toggleGuardOk = OnUiThread(() =>
+        {
+            var toggle = new Microsoft.UI.Xaml.Controls.ToggleSwitch();
+            var userEvents = 0;
+            var syncedEvents = 0;
+            toggle.Toggled += (_, _) =>
+            {
+                if (SBModManager.Ui.ToggleBinding.GetIsSyncing(toggle)) syncedEvents++;
+                else userEvents++;
+            };
+            SBModManager.Ui.ToggleBinding.SetIsOn(toggle, true);
+            SBModManager.Ui.ToggleBinding.SetIsOn(toggle, false);
+            SBModManager.Ui.ToggleBinding.Sync(toggle, true);
+            var afterProgrammatic = userEvents == 0 && syncedEvents == 3 && toggle.IsOn;
+            toggle.IsOn = false; // simulates user toggle outside ToggleBinding
+            return afterProgrammatic && userEvents == 1 && !SBModManager.Ui.ToggleBinding.GetIsSyncing(toggle);
+        }, false);
+        check("虚拟化开关守卫：容器复用同步不触发误启用且真实点击正常触发", toggleGuardOk);
     }
 }

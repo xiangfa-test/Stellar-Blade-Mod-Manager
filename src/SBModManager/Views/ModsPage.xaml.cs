@@ -618,14 +618,14 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         try
         {
             if (_rebuildingList) return;
-            if (sender is not ToggleSwitch toggle || toggle.DataContext is not ModItem item) return;
+            if (sender is not ToggleSwitch toggle) return;
+            if (Ui.ToggleBinding.GetIsSyncing(toggle)) return;
+            if (toggle.DataContext is not ModItem item) return;
             if (item.Enabled == toggle.IsOn) return;
             await SetModEnabledAsync(item, toggle.IsOn);
             if (toggle.DataContext == item && toggle.IsOn != item.Enabled)
             {
-                _rebuildingList = true;
-                try { toggle.IsOn = item.Enabled; }
-                finally { _rebuildingList = false; }
+                Ui.ToggleBinding.Sync(toggle, item.Enabled);
             }
         }
         catch (Exception ex)
@@ -891,9 +891,21 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     /// </summary>
     private void ModList_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
+        if (args.InRecycleQueue) return;
         if (args.ItemContainer is ListViewItem container && args.Item is ModItem item)
         {
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(container, item.Name);
+            if (container.ContentTemplateRoot is Panel rootPanel)
+            {
+                foreach (var child in rootPanel.Children)
+                {
+                    if (child is ToggleSwitch toggle)
+                    {
+                        Ui.ToggleBinding.Sync(toggle, item.Enabled);
+                        break;
+                    }
+                }
+            }
         }
     }
 

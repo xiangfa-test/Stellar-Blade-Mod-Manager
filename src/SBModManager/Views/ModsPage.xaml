@@ -294,7 +294,7 @@
                                     <ToggleSwitch
                                         Grid.Column="0"
                                         MinWidth="0"
-                                        IsOn="{x:Bind Enabled, Mode=OneWay}"
+                                        ui:ToggleBinding.IsOn="{x:Bind Enabled, Mode=OneWay}"
                                         OffContent=""
                                         OnContent=""
                                         Toggled="ModToggle_Toggled" />
