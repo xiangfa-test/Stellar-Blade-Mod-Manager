@@ -53,6 +53,7 @@ public static partial class SelfTest
         Check("自检守卫：测试目录放行", UnsafeGameDirReason(gameDir) is null, gameDir);
 
         var madeMods = new List<ModRecord>();
+        var tempCleanup = new List<string>();
         try
         {
             // 1) PAK mod import + deploy
@@ -589,6 +590,7 @@ public static partial class SelfTest
 
             // 1m) robustness: bad data must not crash the app
             var configBackup = File.Exists(AppPaths.ConfigFile) ? File.ReadAllText(AppPaths.ConfigFile) : null;
+            var corruptBefore = Directory.GetFiles(AppPaths.Root, "config.json.corrupt-*").ToHashSet(StringComparer.OrdinalIgnoreCase);
             var configThrew = false;
             try
             {
@@ -601,7 +603,14 @@ public static partial class SelfTest
             }
             finally
             {
-                if (configBackup is not null) File.WriteAllText(AppPaths.ConfigFile, configBackup);
+                if (configBackup is not null) FileSafe.WriteAllText(AppPaths.ConfigFile, configBackup);
+                foreach (var corrupt in Directory.GetFiles(AppPaths.Root, "config.json.corrupt-*"))
+                {
+                    if (!corruptBefore.Contains(corrupt))
+                    {
+                        try { File.Delete(corrupt); } catch { }
+                    }
+                }
                 AppState.Instance.Load();
             }
             Check("损坏的 config.json 不崩溃", !configThrew);
@@ -1422,6 +1431,9 @@ public static partial class SelfTest
                 }
             }
 
+            // 3d) Security, persistence, network, crash-watcher and localization regression suite
+            RunRegressionChecks(Check, gameDir, madeMods, tempCleanup);
+
             // 4) External scan should not throw
             var external = Deployer.ScanExternal(gameDir);
             Check("外部文件扫描正常", true, $"{external.Count} 组");
@@ -1452,6 +1464,33 @@ public static partial class SelfTest
                     report.AppendLine("[WARN] 清理失败: " + ex.Message);
                 }
             }
+            foreach (var path in tempCleanup)
+            {
+                try
+                {
+                    if (Directory.Exists(path)) FileSafe.DeleteDirectoryForce(path);
+                    else if (File.Exists(path)) FileSafe.DeleteFileForce(path);
+                }
+                catch
+                {
+                    // best effort
+                }
+            }
+            try
+            {
+                if (Directory.Exists(AppPaths.TempRoot))
+                {
+                    foreach (var file in Directory.GetFiles(AppPaths.TempRoot, "selftest-*"))
+                    {
+                        try { FileSafe.DeleteFileForce(file); } catch { }
+                    }
+                }
+            }
+            catch
+            {
+                // best effort
+            }
+            try { AppServices.State.ReloadLibrary(); } catch { }
             report.AppendLine($"RESULT: {(failures == 0 ? "ALL PASS" : $"{failures} FAILED")}");
             File.WriteAllText(reportPath, report.ToString());
             Log.Info("自检结束: " + (failures == 0 ? "全部通过" : failures + " 项失败"));

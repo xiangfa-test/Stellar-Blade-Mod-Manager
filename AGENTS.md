@@ -119,8 +119,13 @@ Debug 页按钮跑同一套是 146 项
 - **对话框一律走 `Ui.Dialogs.ShowAsync(dialog, root)`**：它校验 `XamlRoot`（为空就跳过并记日志，
   而不是抛「参数错误」），并用 `SemaphoreSlim(1,1)` 串行化——同一窗口只能开一个 `ContentDialog`，
   以前并发打开会抛「已有对话框」。`ConfirmAsync` / `InfoAsync` 也走同一闸门。
-- `async void` 事件处理器共 53 个，**全部**有 try/catch（脚本核对 `without try = 0`），
+- `async void` 事件处理器共 56 个，**全部**有 try/catch（脚本核对 `without try = 0`），
   新增时保持这个约定。
+- **安全与网络基础组件**：
+  - `Services/PathGuard.cs`：所有来自外部归档、FOMOD、模组元数据、方案 ID 的路径拼接必须通过 `TryCombineUnderRoot`/`CombineUnderRoot`/`IsSafeSegment` 校验；`ResolveRealPath` 解析 NTFS 联接/符号链接。
+  - `Services/CredentialProtector.cs`：使用 Windows DPAPI（`crypt32.dll` `CryptProtectData`）保护 `config.json` 中的 `NexusApiKey`（前缀 `dpapi:`），旧版明文自动读取并迁移。
+  - `Ui/SafeUri.cs`：所有外部链接跳转统一走 `SafeUri.LaunchHttpAsync`（仅放行 `http/https`）。
+  - `Services/HttpClients.cs`：复用全局 `SocketsHttpHandler` 连接池（`General`/`NexusApi`/`NoRedirect`/`Download`），禁止随意 `new HttpClient()`。
 
 ### 状态文件写入（Services/FileSafe.cs）
 
@@ -142,8 +147,8 @@ Debug 页按钮跑同一套是 146 项
   `SB/Binaries/Win64`（ue4ss/Mods + dwmapi.dll）；IniTweak → `%LOCALAPPDATA%\SB\Saved\Config`；
   GameRoot → 游戏根目录；Video → `SB/Content/Movies`；LogicMod → `SB/Content/Paks/LogicMods`
 - PAK 顺序前缀：`AppConfig.PakOrderPrefixEnabled` 时文件名加 `0001_`
-- 同盘优先硬链接，失败回退复制；覆盖他人文件先备份，停用时还原
-- 所有部署/停用/重建走同一把 `FileLock`；`Deployer.DeploymentChanged` 事件通知缓存失效
+- 同盘优先硬链接（`IniTweak` 除外，配置一律复制），失败回退复制；覆盖原版文件写入共享 `DeployState.VanillaBackups`，仅当最后一个占用该路径的模组停用时还原，防止多模组覆盖原版后错序停用导致原版丢失。
+- 所有部署/停用/重建走同一把 `Deployer.StateSyncRoot`（`FileLock`），锁序固定 `StateSyncRoot -> DeployMutex -> AppState.SaveLock -> Log.Sync`；`Deployer.DeploymentChanged` 事件在锁外触发通知缓存失效。
 - **跨进程**：三个入口另外持有命名互斥量 `Local\SBModManager.Deploy`，防止便携版与安装版
   （`SBMM_INSTANCE_SUFFIX` 不同）同时写同一个游戏目录。取不到锁 60s 后继续并记警告；
   `AbandonedMutexException`（上个实例部署中崩溃）会接管锁而不是永久卡住。
@@ -297,8 +302,7 @@ Debug 页按钮跑同一套是 146 项
 
 ## 8. 发布流程（每次都要走完）
 
-1. 升版本：`SBModManager.csproj` 的 `<Version>`、`AboutPage.xaml`
-   （README 里的版本用 shields.io 动态徽章，不需要手改）
+1. 升版本：`SBModManager.csproj` 的 `<Version>`（`AboutPage` 已自动读取程序集版本，README 使用动态徽章，均无需手改）
 2. 写 `_scratch/release/notes-vX.Y.Z.md`：**只写本版改动**，不带作者、不带历史
    - 体例：`## 剑星 MOD 管理器 vX.Y.Z` → `### 新增` / `### 修复` / `### 说明`
      （个别版本可加 `### 改进`、`### 内部改进`）
@@ -340,12 +344,10 @@ Debug 页按钮跑同一套是 146 项
 - 没有单元测试框架，只有端到端自检；核心服务仍以 static 为主（`AppServices` 已收口状态，仍无 DI/接口）
 - 部署已加跨进程互斥量（`Local\SBModManager.Deploy`），但它是**按登录会话**生效的：同一会话内的
   多个实例（便携版 + 安装版）互斥，跨 Windows 会话（例如另一个登录用户）仍不互斥，那种场景需要改 `Global\` 或文件锁
-- `async void` 事件处理器 53 处已全部带 try/catch（每个都记「界面操作失败: <处理器名>」），
+- `async void` 事件处理器 56 处已全部带 try/catch（每个都记「界面操作失败: <处理器名>」），
   后续可继续收敛为 `UiTask.Safe`，但不是正确性问题
-- 代码内 UI 文案（含插值串）已接入 `Localization.T`，运行时切换语言可整页刷新；仅剩筛选下拉的哨兵项保持中文（见「本地化」一节）
-- 自检仍是单个 `Run` 方法（约 1400 行、153 项检查，各段共享大量局部变量）：可独立的方法
-  （`OnUiThread` / `ModEnabledInJson`）已拆到 `Services/SelfTest.Helpers.cs`（partial）。
-  若要继续拆成「导入/部署/本地化/N 网」多文件，需先把共享状态收进上下文对象，否则只能靠参数搬运
+- 代码内 UI 文案（含插值串）已接入 `Localization.T`，运行时切换语言可整页刷新（`strings.json` 含键一致与 `{0}/{1}` 占位符一致性双自检）
+- 自检已拆分为 `SelfTest.cs` + `SelfTest.Helpers.cs` + `SelfTest.Regression.cs`（涵盖路径安全、归档安全、多模组原版备份、DPAPI、更新器 SemVer/脚本、N 网解析、崩溃窗口、本地化隔离等回归用例）。
 - FOMOD 不执行脚本安装器；资源冲突分析是近似（只读 `.utoc` 明文）
 - 合集安装已合并到 `CollectionInstaller.InstallAsync`（合集页与模组页都走它）；
   `ModsPage.Nexus.cs` 里剩下的下载循环是 **nxm 单文件**下载，属于另一条功能，不要误合并

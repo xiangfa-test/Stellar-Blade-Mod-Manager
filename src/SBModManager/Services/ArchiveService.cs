@@ -55,7 +55,7 @@ public static class ArchiveService
     }
 
     /// <summary>Thrown when an archive violates path-traversal or decompression-bomb limits.</summary>
-    private sealed class ArchiveSecurityException(string message) : Exception(message);
+    internal sealed class ArchiveSecurityException(string message) : Exception(message);
 
     /// <summary>
     /// Safely extract a ZIP archive with path-traversal protection and cumulative byte/entry limits.

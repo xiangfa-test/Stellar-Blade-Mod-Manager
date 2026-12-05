@@ -377,8 +377,21 @@ public static class FomodInstaller
         return 1;
     }
 
+    private static void EnsureDestinationSafe(string rawDestination, string context)
+    {
+        if (string.IsNullOrWhiteSpace(rawDestination)) return;
+        var trimmed = rawDestination.Replace('/', '\\').Trim();
+        if (trimmed is "." or "\\" || trimmed.Equals("data", StringComparison.OrdinalIgnoreCase)) return;
+        if (Path.IsPathRooted(trimmed) || trimmed.Contains(':') ||
+            trimmed.Split('\\', StringSplitOptions.RemoveEmptyEntries).Any(p => p == ".."))
+        {
+            throw new InvalidOperationException($"拒绝越界路径（{context}）: {rawDestination}");
+        }
+    }
+
     private static string StagingFolderRoot(string staging, string rawDestination)
     {
+        EnsureDestinationSafe(rawDestination, "FOMOD folder destination");
         var destination = rawDestination.Replace('/', '\\').Trim().Trim('\\');
         if (string.IsNullOrWhiteSpace(destination) ||
             destination.Equals("data", StringComparison.OrdinalIgnoreCase) ||
@@ -399,6 +412,7 @@ public static class FomodInstaller
 
     private static string StagingPath(string staging, FomodFileEntry entry, string sourceFile)
     {
+        EnsureDestinationSafe(entry.Destination, "FOMOD file destination");
         var fileName = Path.GetFileName(sourceFile);
         var destination = entry.Destination.Replace('/', '\\').Trim().Trim('\\');
         if (string.IsNullOrWhiteSpace(destination) ||
