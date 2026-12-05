@@ -29,16 +29,19 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         {
             StatusLine.Text = Localization.T("尚未设置游戏目录。");
             PathLine.Text = Localization.T("请先在「设置」中指定游戏安装目录。");
+            SetBadge(Ue4ssStatusBadge, Ue4ssStatusBadgeText, Localization.T("未配置"), "TextFillColorSecondaryBrush");
         }
         else if (Deployer.IsUe4ssInstalled(gameDir))
         {
             StatusLine.Text = Localization.T("已检测到 UE4SS 运行库 ✓（ue4ss 文件夹 + dwmapi.dll）");
             PathLine.Text = Deployer.BinariesDir(gameDir);
+            SetBadge(Ue4ssStatusBadge, Ue4ssStatusBadgeText, Localization.T("已就绪"), "SystemFillColorSuccessBrush");
         }
         else
         {
             StatusLine.Text = Localization.T("未检测到 UE4SS 运行库。需要脚本模组时请先安装 UE4SS。");
             PathLine.Text = string.Format(Localization.T("预期位置: {0}"), Deployer.BinariesDir(gameDir));
+            SetBadge(Ue4ssStatusBadge, Ue4ssStatusBadgeText, Localization.T("未安装"), "SystemFillColorCautionBrush");
         }
 
         Ue4ssMods.Clear();
@@ -79,6 +82,33 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
 
         FixCompatButton.Visibility = status.CanApply ? Visibility.Visible : Visibility.Collapsed;
         RevertCompatButton.Visibility = status.CanRevert ? Visibility.Visible : Visibility.Collapsed;
+
+        switch (status.State)
+        {
+            case Ue4ssCompatState.NeedsFix:
+                SetBadge(CompatStatusBadge, CompatStatusBadgeText, Localization.T("需要修复"), "SystemFillColorCriticalBrush");
+                break;
+            case Ue4ssCompatState.Fixed:
+                SetBadge(CompatStatusBadge, CompatStatusBadgeText, Localization.T("已修复"), "SystemFillColorSuccessBrush");
+                break;
+            case Ue4ssCompatState.Healthy:
+                SetBadge(CompatStatusBadge, CompatStatusBadgeText, Localization.T("正常"), "SystemFillColorSuccessBrush");
+                break;
+            default:
+                SetBadge(CompatStatusBadge, CompatStatusBadgeText, Localization.T("未安装"), "TextFillColorSecondaryBrush");
+                break;
+        }
+    }
+
+    private static void SetBadge(Border badge, TextBlock label, string text, string brushKey)
+    {
+        label.Text = text;
+        if (Application.Current.Resources.TryGetValue(brushKey, out var value) &&
+            value is Microsoft.UI.Xaml.Media.Brush brush)
+        {
+            label.Foreground = brush;
+            badge.BorderBrush = brush;
+        }
     }
 
     private async void FixCompat_Click(object sender, RoutedEventArgs e)
@@ -153,6 +183,9 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
             }
 
             SetBusy(true);
+            Ue4ssDownloadProgress.Visibility = Visibility.Visible;
+            Ue4ssDownloadProgress.IsIndeterminate = true;
+            Ue4ssDownloadProgress.Value = 0;
             ReleaseLine.Text = Localization.T("正在查询 GitHub 最新 Release…");
             var release = await GitHubService.GetLatestReleaseAsync(State.Config.Ue4ssRepository);
             var asset = GitHubService.PickUe4ssAsset(release)
@@ -161,8 +194,14 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
             ReleaseLine.Text = string.Format(Localization.T("正在下载 {0}（{1}）…"), asset.Name, release.TagName);
             Directory.CreateDirectory(AppPaths.TempRoot);
             zip = Path.Combine(AppPaths.TempRoot, "ue4ss-" + Guid.NewGuid().ToString("N")[..6] + ".zip");
-            var progress = new Progress<double>(percent => ReleaseLine.Text = string.Format(Localization.T("下载中 {0:0}% …"), percent));
+            var progress = new Progress<double>(percent =>
+            {
+                Ue4ssDownloadProgress.IsIndeterminate = false;
+                Ue4ssDownloadProgress.Value = percent;
+                ReleaseLine.Text = string.Format(Localization.T("下载中 {0:0}% …"), percent);
+            });
             await GitHubService.DownloadAsync(asset.DownloadUrl, zip, progress);
+            Ue4ssDownloadProgress.IsIndeterminate = true;
 
             var summary = await InstallArchiveAsync(zip, release.TagName.TrimStart('v', 'V'),
                 release.HtmlUrl, string.Format(Localization.T("已从 {0} 下载 {1}"), State.Config.Ue4ssRepository, asset.Name));
@@ -176,6 +215,8 @@ public sealed partial class RuntimePage : Page, ILanguageAwarePage
         }
         finally
         {
+            Ue4ssDownloadProgress.IsIndeterminate = false;
+            Ue4ssDownloadProgress.Visibility = Visibility.Collapsed;
             SetBusy(false);
             if (zip is not null) ResumableDownloader.CleanupArtifacts(zip);
         }

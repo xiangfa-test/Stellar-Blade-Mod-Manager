@@ -14,6 +14,9 @@ public sealed class NexusItem
     public string Summary { get; set; } = "";
     public string Meta { get; set; } = "";
     public BitmapImage? Thumbnail { get; set; }
+    public bool IsInstalled { get; set; }
+    public Visibility InstalledVisibility => IsInstalled ? Visibility.Visible : Visibility.Collapsed;
+    public string InstalledText => Localization.T("已安装");
 }
 
 public sealed partial class NexusPage : Page, ILanguageAwarePage
@@ -28,6 +31,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     private int _loadGeneration;
     private bool _suppressFilter;
     private bool _initialLoaded;
+    private bool _gridMode = true;
 
     private static IAppState State => AppServices.State;
 
@@ -35,6 +39,8 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         InitializeComponent();
         ModList.ItemsSource = Items;
+        ModGrid.ItemsSource = Items;
+        ApplyViewMode();
         _suppressFilter = true;
         KindBox.SelectedIndex = 0;
         _suppressFilter = false;
@@ -43,6 +49,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
 
     public void OnLanguageChanged()
     {
+        ApplyViewMode();
         if (IsLoaded && Items.Count > 0)
         {
             var key = State.Config.NexusApiKey;
@@ -50,6 +57,21 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 ? string.Format(Localization.T("{0} 个模组（未配置 API Key：可浏览，详情与下载需要 Key）"), _all.Count)
                 : string.Format(Localization.T("{0} 个模组"), _all.Count);
         }
+    }
+
+    private void ToggleViewMode_Click(object sender, RoutedEventArgs e)
+    {
+        _gridMode = !_gridMode;
+        ApplyViewMode();
+    }
+
+    private void ApplyViewMode()
+    {
+        ModGrid.Visibility = _gridMode ? Visibility.Visible : Visibility.Collapsed;
+        ModList.Visibility = _gridMode ? Visibility.Collapsed : Visibility.Visible;
+        ViewModeIcon.Glyph = _gridMode ? "\uE8FD" : "\uF0E2";
+        ViewModeText.Text = _gridMode ? Localization.T("列表视图") : Localization.T("卡片视图");
+        Localization.ApplyDeferred(_gridMode ? ModGrid : ModList);
     }
 
     private async void OnPageLoaded(object sender, RoutedEventArgs e)
@@ -225,6 +247,11 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
 
     private void AppendPage()
     {
+        var installedIds = State.Library
+            .Where(r => r.NexusModId is > 0)
+            .Select(r => r.NexusModId!.Value)
+            .ToHashSet();
+
         foreach (var mod in _all.Skip(_shown).Take(PageSize))
         {
             Items.Add(new NexusItem
@@ -234,11 +261,14 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 Summary = string.IsNullOrWhiteSpace(mod.Summary) ? mod.Category : mod.Summary,
                 Meta = mod.MetaText,
                 Thumbnail = TryImage(mod.PictureUrl),
+                IsInstalled = installedIds.Contains(mod.ModId),
             });
         }
 
         _shown = Items.Count;
         LoadMoreButton.Visibility = _shown < _all.Count ? Visibility.Visible : Visibility.Collapsed;
+        NexusEmptyPanel.Visibility = Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        Localization.ApplyDeferred(_gridMode ? ModGrid : ModList);
     }
 
     private static BitmapImage? TryImage(string url)
@@ -328,8 +358,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri("https://www.nexusmods.com/settings/api-keys"));
+            await SafeUri.LaunchHttpAsync("https://www.nexusmods.com/settings/api-keys");
         }
         catch (Exception ex)
         {
@@ -341,8 +370,7 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            await Windows.System.Launcher.LaunchUriAsync(
-                new Uri($"https://www.nexusmods.com/{State.Config.NexusGameDomain}"));
+            await SafeUri.LaunchHttpAsync($"https://www.nexusmods.com/{Uri.EscapeDataString(State.Config.NexusGameDomain)}");
         }
         catch (Exception ex)
         {
@@ -375,7 +403,8 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
     {
         try
         {
-            if (item is not null && ModList.ContainerFromItem(item) is FrameworkElement container)
+            ListViewBase activeList = _gridMode ? ModGrid : ModList;
+            if (item is not null && activeList.ContainerFromItem(item) is FrameworkElement container)
             {
                 Microsoft.UI.Xaml.Media.Animation.ConnectedAnimationService
                     .GetForCurrentView()
@@ -428,6 +457,15 @@ public sealed partial class NexusPage : Page, ILanguageAwarePage
                 if (record is not null)
                 {
                     StatusText.Text = string.Format(Localization.T("已导入「{0}」"), record.Name);
+                    if (item is not null && !item.IsInstalled)
+                    {
+                        var idx = Items.IndexOf(item);
+                        if (idx >= 0)
+                        {
+                            item.IsInstalled = true;
+                            Items[idx] = item;
+                        }
+                    }
                 }
                 else if (DownloadFallbackController.IsPremiumOnly(error))
                 {

@@ -172,6 +172,8 @@
                             Toggled="PakPrefix_Toggled" />
                     </Grid>
 
+                    <Border Style="{StaticResource SettingsRowSeparatorStyle}" />
+
                     <Grid Style="{StaticResource SettingsRowStyle}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
@@ -192,6 +194,8 @@
                             VerticalAlignment="Center"
                             Toggled="CrashCapture_Toggled" />
                     </Grid>
+
+                    <Border Style="{StaticResource SettingsRowSeparatorStyle}" />
 
                     <Grid Style="{StaticResource SettingsRowStyle}">
                         <Grid.ColumnDefinitions>
@@ -217,7 +221,7 @@
             <!--  ===== 外观与行为 =====  -->
             <TextBlock Style="{StaticResource SettingsSectionHeaderStyle}" Text="外观与行为" />
 
-            <Border Style="{StaticResource SettingsCardStyle}">
+            <Border Margin="0,0,0,8" Style="{StaticResource SettingsCardStyle}">
                 <Grid Style="{StaticResource SettingsRowStyle}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -367,6 +371,8 @@
                             VerticalAlignment="Center"
                             Toggled="Debug_Toggled" />
                     </Grid>
+
+                    <Border Style="{StaticResource SettingsRowSeparatorStyle}" />
 
                     <Grid Style="{StaticResource SettingsRowStyle}">
                         <Grid.ColumnDefinitions>
@@ -518,13 +524,26 @@
             </Border>
 
             <!--  ===== 目录信息 =====  -->
-            <TextBlock Style="{StaticResource SettingsSectionHeaderStyle}" Text="目录" />
+            <TextBlock Style="{StaticResource SettingsSectionHeaderStyle}" Text="数据与配置" />
 
             <Border Style="{StaticResource SettingsCardStyle}">
-                <StackPanel Padding="16,12" Spacing="6">
-                    <TextBlock x:Name="LibraryPathText" Style="{StaticResource SettingsRowDescriptionStyle}" />
-                    <TextBlock x:Name="DataPathText" Style="{StaticResource SettingsRowDescriptionStyle}" />
-                </StackPanel>
+                <Grid Style="{StaticResource SettingsRowStyle}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Grid.Column="0" Glyph="&#xE8B7;" Style="{StaticResource SettingsRowIconStyle}" />
+                    <StackPanel Grid.Column="1" Spacing="0">
+                        <TextBlock Style="{StaticResource SettingsRowTitleStyle}" Text="数据目录" />
+                        <TextBlock x:Name="DataPathText" Style="{StaticResource SettingsRowDescriptionStyle}" />
+                    </StackPanel>
+                    <Button
+                        Grid.Column="2"
+                        VerticalAlignment="Center"
+                        Click="OpenDataDir_Click"
+                        Content="打开文件夹" />
+                </Grid>
             </Border>
 
             <!--  ===== 支持的模组类型 =====  -->

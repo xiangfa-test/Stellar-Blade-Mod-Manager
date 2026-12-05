@@ -9,28 +9,41 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Spacing="2">
-            <TextBlock Style="{StaticResource SettingsPageTitleStyle}" Text="加载顺序" />
+            <TextBlock Margin="0,4,0,2" Style="{StaticResource SettingsPageTitleStyle}" Text="加载顺序" />
             <TextBlock
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                 Style="{StaticResource CaptionTextBlockStyle}"
-                Text="拖动条目调整顺序，越靠后加载的模组会覆盖前面模组的同名文件。调整后点「应用顺序」重新部署。"
+                Text="拖动条目调整顺序，越靠后加载的模组会覆盖前面模组的同名文件。调整后点「应用顺序并重建部署」生效。"
                 TextWrapping="Wrap" />
         </StackPanel>
 
-        <StackPanel
+        <InfoBar
+            x:Name="PendingOrderBar"
             Grid.Row="1"
+            IsClosable="False"
+            IsOpen="False"
+            Severity="Warning"
+            Title="加载顺序已修改，尚未应用到游戏目录"
+            Message="点击下方「应用顺序并重建部署」使新顺序生效。" />
+
+        <StackPanel
+            Grid.Row="2"
             Orientation="Horizontal"
             Spacing="8">
             <Button
+                x:Name="ApplyButton"
                 Click="Apply_Click"
                 Content="应用顺序并重建部署"
                 Style="{StaticResource AccentButtonStyle}" />
+            <Button Click="Top_Click" Content="置顶" />
             <Button Click="Up_Click" Content="上移" />
             <Button Click="Down_Click" Content="下移" />
+            <Button Click="Bottom_Click" Content="置底" />
             <Button Click="Refresh_Click" Content="刷新" />
             <TextBlock
                 x:Name="StatusText"
@@ -41,54 +54,80 @@
         </StackPanel>
 
         <Border
-            Grid.Row="2"
+            Grid.Row="3"
             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
             BorderThickness="1"
             CornerRadius="8">
-            <ListView
-                x:Name="OrderList"
-                AllowDrop="True"
-                CanDragItems="True"
-                CanReorderItems="True"
-                DragItemsCompleted="OrderList_DragItemsCompleted"
-                SelectionMode="Single">
-                <ListView.ItemContainerStyle>
-                    <Style TargetType="ListViewItem">
-                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                    </Style>
-                </ListView.ItemContainerStyle>
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:LoadOrderItem">
-                        <Grid Padding="8,8" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="34" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock
-                                Grid.Column="0"
-                                VerticalAlignment="Center"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="{x:Bind PriorityText, Mode=OneWay}" />
-                            <StackPanel Grid.Column="1" Spacing="1">
-                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+            <Grid>
+                <ListView
+                    x:Name="OrderList"
+                    AllowDrop="True"
+                    CanDragItems="True"
+                    CanReorderItems="True"
+                    DragItemsCompleted="OrderList_DragItemsCompleted"
+                    SelectionMode="Single">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="local:LoadOrderItem">
+                            <Grid Padding="8,8" ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="34" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon
+                                    Grid.Column="0"
+                                    VerticalAlignment="Center"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                    Glyph="&#xE700;" />
                                 <TextBlock
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Text="{x:Bind PriorityText, Mode=OneWay}" />
+                                <StackPanel Grid.Column="2" Spacing="1">
+                                    <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Text="{x:Bind Subtitle}"
+                                        TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <TextBlock
+                                    Grid.Column="3"
+                                    VerticalAlignment="Center"
                                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                     Style="{StaticResource CaptionTextBlockStyle}"
-                                    Text="{x:Bind Subtitle}"
-                                    TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                            <TextBlock
-                                Grid.Column="2"
-                                VerticalAlignment="Center"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Style="{StaticResource CaptionTextBlockStyle}"
-                                Text="{x:Bind EnabledText}" />
-                        </Grid>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-            </ListView>
+                                    Text="{x:Bind EnabledText}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+
+                <StackPanel
+                    x:Name="EmptyOrderPanel"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Spacing="8"
+                    Visibility="Collapsed">
+                    <FontIcon
+                        HorizontalAlignment="Center"
+                        FontSize="32"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Glyph="&#xE8CB;" />
+                    <TextBlock
+                        HorizontalAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Text="模组库为空，导入模组后可在此调整加载顺序。" />
+                </StackPanel>
+            </Grid>
         </Border>
     </Grid>
 </Page>

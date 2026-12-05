@@ -69,6 +69,15 @@
                 SelectionChanged="Tag_Changed"
                 TextSubmitted="Tag_Submitted" />
             <Button x:Name="RefreshButton" Click="Refresh_Click" Content="刷新" />
+            <Button
+                x:Name="ViewModeButton"
+                Click="ToggleViewMode_Click"
+                ToolTipService.ToolTip="切换卡片网格视图与列表视图">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon x:Name="ViewModeIcon" FontSize="14" Glyph="&#xE8FD;" />
+                    <TextBlock x:Name="ViewModeText" Text="列表视图" />
+                </StackPanel>
+            </Button>
             <Button Click="OpenSite_Click" Content="打开 N 网站点" />
             <Button
                 x:Name="GetKeyButton"
@@ -98,63 +107,176 @@
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
-            <ListView
-                x:Name="ModList"
-                Grid.Row="0" SelectionMode="Single" IsItemClickEnabled="True" ItemClick="ModList_ItemClick">
-                <ListView.ItemContainerStyle>
-                    <Style TargetType="ListViewItem">
-                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                    </Style>
-                </ListView.ItemContainerStyle>
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:NexusItem">
-                        <Grid Padding="8" ColumnSpacing="12">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="96" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
+
+                <!--  Visual card grid (default: large 16:9 thumbnails for outfits)  -->
+                <GridView
+                    x:Name="ModGrid"
+                    Grid.Row="0"
+                    Padding="12"
+                    IsItemClickEnabled="True"
+                    ItemClick="ModList_ItemClick"
+                    SelectionMode="Single">
+                    <GridView.ItemContainerStyle>
+                        <Style TargetType="GridViewItem">
+                            <Setter Property="Margin" Value="6" />
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </GridView.ItemContainerStyle>
+                    <GridView.ItemTemplate>
+                        <DataTemplate x:DataType="local:NexusItem">
                             <Border
-                                Grid.Column="0"
-                                Width="96"
-                                Height="56"
-                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                CornerRadius="4">
-                                <Image Stretch="UniformToFill" Source="{x:Bind Thumbnail}" />
+                                Width="256"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8">
+                                <StackPanel>
+                                    <Grid Height="144" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                        <Image Stretch="UniformToFill" Source="{x:Bind Thumbnail}" />
+                                        <Border
+                                            Margin="8"
+                                            Padding="7,2"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Top"
+                                            Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}"
+                                            BorderBrush="{ThemeResource SystemFillColorSuccessBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Visibility="{x:Bind InstalledVisibility}">
+                                            <TextBlock
+                                                FontSize="11"
+                                                FontWeight="SemiBold"
+                                                Foreground="{ThemeResource SystemFillColorSuccessBrush}"
+                                                Text="{x:Bind InstalledText}" />
+                                        </Border>
+                                    </Grid>
+                                    <StackPanel Padding="10,8,10,10" Spacing="4">
+                                        <TextBlock
+                                            Style="{StaticResource BodyStrongTextBlockStyle}"
+                                            MaxLines="1"
+                                            Text="{x:Bind Name}"
+                                            TextTrimming="CharacterEllipsis" />
+                                        <TextBlock
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            Text="{x:Bind Meta}"
+                                            TextTrimming="CharacterEllipsis" />
+                                        <TextBlock
+                                            Height="32"
+                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                            MaxLines="2"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            Text="{x:Bind Summary}"
+                                            TextTrimming="CharacterEllipsis"
+                                            TextWrapping="Wrap" />
+                                        <StackPanel Margin="0,4,0,0" Orientation="Horizontal" Spacing="6">
+                                            <Button Click="Detail_Click" Content="详情" Tag="{x:Bind ModId}" />
+                                            <Button Click="Download_Click" Content="下载导入" Style="{StaticResource AccentButtonStyle}" Tag="{x:Bind ModId}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </StackPanel>
                             </Border>
-                            <StackPanel Grid.Column="1" Spacing="2">
-                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    Text="{x:Bind Meta}"
-                                    TextTrimming="CharacterEllipsis" />
-                                <TextBlock
-                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    Text="{x:Bind Summary}"
-                                    TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                            <StackPanel
-                                Grid.Column="2"
-                                VerticalAlignment="Center"
-                                Orientation="Horizontal"
-                                Spacing="8">
-                                <Button Click="Detail_Click" Content="详情" Tag="{x:Bind ModId}" />
-                                <Button Click="Download_Click" Content="下载导入" Tag="{x:Bind ModId}" />
-                            </StackPanel>
-                        </Grid>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-            </ListView>
-            <Button
-                x:Name="LoadMoreButton"
-                Grid.Row="1"
-                Margin="0,10,0,10"
-                HorizontalAlignment="Center"
-                Click="LoadMore_Click"
-                Content="加载更多"
-                Visibility="Collapsed" />
+                        </DataTemplate>
+                    </GridView.ItemTemplate>
+                </GridView>
+
+                <!--  Compact list view  -->
+                <ListView
+                    x:Name="ModList"
+                    Grid.Row="0"
+                    IsItemClickEnabled="True"
+                    ItemClick="ModList_ItemClick"
+                    SelectionMode="Single"
+                    Visibility="Collapsed">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="local:NexusItem">
+                            <Grid Padding="8" ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Border
+                                    Grid.Column="0"
+                                    Width="120"
+                                    Height="68"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                    CornerRadius="4">
+                                    <Image Stretch="UniformToFill" Source="{x:Bind Thumbnail}" />
+                                </Border>
+                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                                        <Border
+                                            Padding="6,1"
+                                            Background="{ThemeResource SystemFillColorSuccessBackgroundBrush}"
+                                            BorderBrush="{ThemeResource SystemFillColorSuccessBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Visibility="{x:Bind InstalledVisibility}">
+                                            <TextBlock
+                                                FontSize="11"
+                                                FontWeight="SemiBold"
+                                                Foreground="{ThemeResource SystemFillColorSuccessBrush}"
+                                                Text="{x:Bind InstalledText}" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Text="{x:Bind Meta}"
+                                        TextTrimming="CharacterEllipsis" />
+                                    <TextBlock
+                                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        Text="{x:Bind Summary}"
+                                        TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <StackPanel
+                                    Grid.Column="2"
+                                    VerticalAlignment="Center"
+                                    Orientation="Horizontal"
+                                    Spacing="8">
+                                    <Button Click="Detail_Click" Content="详情" Tag="{x:Bind ModId}" />
+                                    <Button Click="Download_Click" Content="下载导入" Tag="{x:Bind ModId}" />
+                                </StackPanel>
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+
+                <StackPanel
+                    x:Name="NexusEmptyPanel"
+                    Grid.Row="0"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Spacing="8"
+                    Visibility="Collapsed">
+                    <FontIcon
+                        HorizontalAlignment="Center"
+                        FontSize="32"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Glyph="&#xE774;" />
+                    <TextBlock
+                        HorizontalAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Text="没有找到匹配的 N 网模组" />
+                </StackPanel>
+
+                <Button
+                    x:Name="LoadMoreButton"
+                    Grid.Row="1"
+                    Margin="0,10,0,10"
+                    HorizontalAlignment="Center"
+                    Click="LoadMore_Click"
+                    Content="加载更多"
+                    Visibility="Collapsed" />
             </Grid>
         </Border>
     </Grid>

@@ -238,6 +238,16 @@ public sealed partial class CollectionsPage : Page, ILanguageAwarePage
         }
     }
 
+    private void CollectionMod_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not CollectionModRow row || row.ModId <= 0) return;
+        Frame.Navigate(typeof(NexusDetailPage), new NexusDetailArgs
+        {
+            ModId = row.ModId,
+            Name = row.Name,
+        });
+    }
+
     private async void RevisionBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressRevision || _collection is null) return;

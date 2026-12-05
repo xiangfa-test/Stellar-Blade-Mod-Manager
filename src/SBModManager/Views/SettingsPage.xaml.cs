@@ -43,8 +43,7 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
             StartMenuToggle.IsOn = StartMenuShortcut.Exists();
             LanguageBox.SelectedIndex = (State.Config.Language == "en-US") ? 1 : 0;
             DebugToggle.IsOn = State.Config.ShowDebugPage;
-            LibraryPathText.Text = Localization.T("模组库:") + " " + AppPaths.ModsRoot;
-            DataPathText.Text = Localization.T("数据目录:") + " " + AppPaths.Root;
+            DataPathText.Text = AppPaths.Root;
             if (!string.IsNullOrWhiteSpace(AppPaths.LibraryFallbackWarning))
             {
                 LibraryDirText.Text = string.Format(
@@ -341,6 +340,8 @@ public sealed partial class SettingsPage : Page, ILanguageAwarePage
     }
 
     private void OpenLibrary_Click(object sender, RoutedEventArgs e) => GameLocator.OpenFolder(AppPaths.ModsRoot);
+
+    private void OpenDataDir_Click(object sender, RoutedEventArgs e) => GameLocator.OpenFolder(AppPaths.Root);
 
     private void OpenModsFolder_Click(object sender, RoutedEventArgs e)
     {

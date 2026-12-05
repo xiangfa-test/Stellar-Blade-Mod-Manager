@@ -219,9 +219,34 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
             }
         }
 
-        var rebuilt = new List<ModItem>(State.Library.Count);
-        foreach (var record in State.Library.OrderByDescending(r => r.ImportedAt))
+        var stateTag = (StateFilter?.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
+        var modTypeTag = (ModTypeFilter?.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
+        var sortTag = (SortBox?.SelectedItem as ComboBoxItem)?.Tag as string ?? "imported";
+
+        IEnumerable<ModRecord> ordered = sortTag switch
         {
+            "name" => State.Library.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase),
+            "size" => State.Library.OrderByDescending(r => r.SizeBytes).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase),
+            "priority" => State.Library.OrderBy(r => r.Priority).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase),
+            _ => State.Library.OrderByDescending(r => r.ImportedAt),
+        };
+
+        var rebuilt = new List<ModItem>(State.Library.Count);
+        foreach (var record in ordered)
+        {
+            var enabled = State.IsEnabled(record.Id);
+            var hasConflict = conflictCounts.TryGetValue(record.Id, out var stat) && stat.ConflictCount > 0;
+
+            if (stateTag == "enabled" && !enabled) continue;
+            if (stateTag == "disabled" && enabled) continue;
+            if (stateTag == "update" && !record.UpdateAvailable) continue;
+            if (stateTag == "conflict" && !hasConflict) continue;
+
+            if (modTypeTag != "all" && !string.Equals(record.Type.ToString(), modTypeTag, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             if (filter.Length > 0 &&
                 !record.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
                 !Ui.ModTypeText.Of(record.Type).Contains(filter, StringComparison.OrdinalIgnoreCase) &&
@@ -231,20 +256,22 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                 continue;
             }
 
-            if (RoleFilter.SelectedIndex > 0 && RoleFilter.SelectedItem is string role && !role.StartsWith("全部") &&
+            if (RoleFilter.Visibility == Visibility.Visible &&
+                RoleFilter.SelectedIndex > 0 && RoleFilter.SelectedItem is string role && !role.StartsWith("全部") &&
                 !record.CnsCharacters.Contains(role, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (TypeFilter.SelectedIndex > 0 && TypeFilter.SelectedItem is string outfitType && !outfitType.StartsWith("全部") &&
+            if (TypeFilter.Visibility == Visibility.Visible &&
+                TypeFilter.SelectedIndex > 0 && TypeFilter.SelectedItem is string outfitType && !outfitType.StartsWith("全部") &&
                 !record.CnsOutfitTypes.Contains(outfitType, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var item = new ModItem(record, State.IsEnabled(record.Id));
-            if (conflictCounts.TryGetValue(record.Id, out var stat))
+            var item = new ModItem(record, enabled);
+            if (hasConflict && stat is not null)
             {
                 item.ConflictCount = stat.ConflictCount;
                 item.IsHighConflict = stat.ConflictCount >= Math.Max(2, State.Config.HighConflictThreshold);
@@ -272,15 +299,36 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         {
             _rebuildingList = false;
         }
+
+        var hasActiveFilter = filter.Length > 0 ||
+                              stateTag != "all" ||
+                              modTypeTag != "all" ||
+                              (RoleFilter.Visibility == Visibility.Visible && RoleFilter.SelectedIndex > 0) ||
+                              (TypeFilter.Visibility == Visibility.Visible && TypeFilter.SelectedIndex > 0);
+        if (ClearFilterButton is not null)
+        {
+            ClearFilterButton.Visibility = hasActiveFilter ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (EmptyLibraryPanel is not null && EmptyFilterPanel is not null)
+        {
+            EmptyLibraryPanel.Visibility = State.Library.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            EmptyFilterPanel.Visibility = State.Library.Count > 0 && Mods.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     private void RebuildExternals()
     {
         Externals.Clear();
-        if (GameDir is null) return;
-        foreach (var external in Deployer.ScanExternal(GameDir))
+        if (GameDir is not null)
         {
-            Externals.Add(new ExternalItem(external));
+            foreach (var external in Deployer.ScanExternal(GameDir))
+            {
+                Externals.Add(new ExternalItem(external));
+            }
+        }
+        if (ExternalEmptyPanel is not null)
+        {
+            ExternalEmptyPanel.Visibility = Externals.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 
@@ -704,11 +752,26 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         try
         {
             if (!EnsureGame(out var gameDir)) return;
+            var targets = Mods.Where(m => !m.Enabled).ToList();
+            if (targets.Count == 0)
+            {
+                ShowMessage(InfoBarSeverity.Informational, Localization.T("提示"), Localization.T("当前列表中的所有模组都已启用。"));
+                return;
+            }
+            if (targets.Count >= 2)
+            {
+                if (!await ConfirmAsync(Localization.T("全部启用"),
+                    string.Format(Localization.T("确定要启用当前列表中的 {0} 个未启用模组吗？"), targets.Count)))
+                {
+                    return;
+                }
+            }
+
             SetBusy(true);
             var failed = new List<string>();
             try
             {
-                foreach (var item in Mods.Where(m => !m.Enabled).ToList())
+                foreach (var item in targets)
                 {
                     var result = await Task.Run(() => ModActions.Enable(item.Record));
                     if (result.Success)
@@ -744,10 +807,25 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     {
         try
         {
+            var targets = Mods.Where(m => m.Enabled).ToList();
+            if (targets.Count == 0)
+            {
+                ShowMessage(InfoBarSeverity.Informational, Localization.T("提示"), Localization.T("当前列表中没有已启用的模组。"));
+                return;
+            }
+            if (targets.Count >= 2)
+            {
+                if (!await ConfirmAsync(Localization.T("全部停用"),
+                    string.Format(Localization.T("确定要停用当前列表中的 {0} 个已启用模组吗？这会从游戏目录移除它们部署的文件。"), targets.Count)))
+                {
+                    return;
+                }
+            }
+
             SetBusy(true);
             try
             {
-                foreach (var item in Mods.Where(m => m.Enabled).ToList())
+                foreach (var item in targets)
                 {
                     await Task.Run(() => ModActions.Disable(item.Record));
                     item.Enabled = false;
@@ -958,11 +1036,18 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
                 e.DragUIOverride.Caption = Localization.T("导入到模组库");
                 e.DragUIOverride.IsCaptionVisible = true;
             }
+            DropOverlay.Visibility = Visibility.Visible;
         }
+    }
+
+    private void Root_DragLeave(object sender, DragEventArgs e)
+    {
+        DropOverlay.Visibility = Visibility.Collapsed;
     }
 
     private async void Root_Drop(object sender, DragEventArgs e)
     {
+        DropOverlay.Visibility = Visibility.Collapsed;
         try
         {
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;

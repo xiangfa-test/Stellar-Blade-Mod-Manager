@@ -16,9 +16,18 @@ public sealed class NexusDetailArgs
     public string ThumbnailUrl { get; init; } = "";
 }
 
+public sealed class NexusDetailFileRow
+{
+    public int FileId { get; set; }
+    public string Name { get; set; } = "";
+    public string CategoryLabel { get; set; } = "";
+    public string Meta { get; set; } = "";
+}
+
 /// <summary>Full-screen Nexus mod detail, expanded from the browse list.</summary>
 public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
 {
+    public System.Collections.ObjectModel.ObservableCollection<NexusDetailFileRow> FileRows { get; } = new();
     private int _modId;
     private string _thumbnailFallback = "";
     private string _domain = "stellarblade";
@@ -35,6 +44,7 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
     public NexusDetailPage()
     {
         InitializeComponent();
+        FilesList.ItemsSource = FileRows;
         Unloaded += (_, _) => CancelPageWork();
     }
 
@@ -190,15 +200,38 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
 
     private void RenderFilesList()
     {
-        FilesText.Text = _files.Count == 0
-            ? Localization.T("（没有读取到文件信息，可点「打开网页」查看）")
-            : string.Join("\n", _files
-                .OrderByDescending(f => f.UploadedTimestamp)
-                .Take(12)
-                .Select(f =>
-                    $"• {f.Name}" +
-                    (string.IsNullOrWhiteSpace(f.Version) ? "" : $"  v{f.Version}") +
-                    (string.IsNullOrWhiteSpace(f.Category) ? "" : $"  [{DescribeCategory(f.Category)}]")));
+        FileRows.Clear();
+        if (_files.Count == 0)
+        {
+            FilesCard.Visibility = Visibility.Collapsed;
+            FilesEmptyText.Visibility = Visibility.Visible;
+            FilesEmptyText.Text = Localization.T("（没有读取到文件信息，可点「打开网页」查看）");
+            return;
+        }
+
+        FilesEmptyText.Visibility = Visibility.Collapsed;
+        FilesCard.Visibility = Visibility.Visible;
+        foreach (var f in _files
+            .OrderByDescending(x => string.Equals(x.Category, "MAIN", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(x => x.UploadedTimestamp)
+            .Take(20))
+        {
+            var metaParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(f.Version)) metaParts.Add("v" + f.Version.TrimStart('v', 'V'));
+            if (f.UploadedTimestamp > 0)
+            {
+                metaParts.Add(DateTimeOffset.FromUnixTimeSeconds(f.UploadedTimestamp).LocalDateTime.ToString("yyyy-MM-dd"));
+            }
+
+            FileRows.Add(new NexusDetailFileRow
+            {
+                FileId = f.FileId,
+                Name = string.IsNullOrWhiteSpace(f.Name) ? $"File #{f.FileId}" : f.Name,
+                CategoryLabel = string.IsNullOrWhiteSpace(f.Category) ? Localization.T("文件") : DescribeCategory(f.Category),
+                Meta = string.Join("  ·  ", metaParts),
+            });
+        }
+        Localization.ApplyDeferred(FilesList);
     }
 
     private void Close_Click(object sender, RoutedEventArgs e)
@@ -222,56 +255,79 @@ public sealed partial class NexusDetailPage : Page, ILanguageAwarePage
     {
         try
         {
-            var key = State.Config.NexusApiKey;
-            if (string.IsNullOrWhiteSpace(key) || _leftPage) return;
-
-            var ct = _pageCts?.Token ?? CancellationToken.None;
-            BusyRing.IsActive = true;
-            DownloadButton.IsEnabled = false;
-            try
-            {
-                var progress = new Progress<string>(text =>
-                {
-                    if (!_leftPage) StatusText.Text = text;
-                });
-                var (record, error) = await NexusInstaller.InstallAsync(_domain, _modId, _detail, key, progress, ct);
-                if (_leftPage || ct.IsCancellationRequested) return;
-                if (record is not null)
-                {
-                    StatusText.Text = string.Format(Localization.T("已导入「{0}」。"), record.Name);
-                }
-                else if (DownloadFallbackController.IsPremiumOnly(error))
-                {
-                    StatusText.Text = Localization.T("免费账号需要通过网页下载。");
-                    OpenFallback($"https://www.nexusmods.com/{Uri.EscapeDataString(_domain)}/mods/{_modId}?tab=files");
-                }
-                else
-                {
-                    StatusText.Text = Localization.T("下载失败: ") + (error ?? Localization.T("未知错误"));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // left page
-            }
-            catch (Exception ex)
-            {
-                if (_leftPage) return;
-                Log.Error("下载导入失败", ex);
-                StatusText.Text = Localization.T("下载失败: ") + ex.Message;
-            }
-            finally
-            {
-                if (!_leftPage)
-                {
-                    BusyRing.IsActive = false;
-                    DownloadButton.IsEnabled = true;
-                }
-            }
+            await DownloadSpecificAsync(null);
         }
         catch (Exception ex)
         {
             Log.Error("界面操作失败: Download_Click", ex);
+        }
+    }
+
+    private async void DownloadFile_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (sender is not Button { Tag: int fileId }) return;
+            var file = _files.FirstOrDefault(f => f.FileId == fileId);
+            if (file is null) return;
+            await DownloadSpecificAsync(file);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("界面操作失败: DownloadFile_Click", ex);
+        }
+    }
+
+    private async Task DownloadSpecificAsync(NexusFileInfo? specificFile)
+    {
+        var key = State.Config.NexusApiKey;
+        if (string.IsNullOrWhiteSpace(key) || _leftPage) return;
+
+        var ct = _pageCts?.Token ?? CancellationToken.None;
+        BusyRing.IsActive = true;
+        DownloadButton.IsEnabled = false;
+        FilesList.IsEnabled = false;
+        try
+        {
+            var progress = new Progress<string>(text =>
+            {
+                if (!_leftPage) StatusText.Text = text;
+            });
+            var (record, error) = await NexusInstaller.InstallAsync(
+                _domain, _modId, _detail, key, progress, ct, specificFile);
+            if (_leftPage || ct.IsCancellationRequested) return;
+            if (record is not null)
+            {
+                StatusText.Text = string.Format(Localization.T("已导入「{0}」。"), record.Name);
+            }
+            else if (DownloadFallbackController.IsPremiumOnly(error))
+            {
+                StatusText.Text = Localization.T("免费账号需要通过网页下载。");
+                OpenFallback($"https://www.nexusmods.com/{Uri.EscapeDataString(_domain)}/mods/{_modId}?tab=files");
+            }
+            else
+            {
+                StatusText.Text = Localization.T("下载失败: ") + (error ?? Localization.T("未知错误"));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // left page
+        }
+        catch (Exception ex)
+        {
+            if (_leftPage) return;
+            Log.Error("下载导入失败", ex);
+            StatusText.Text = Localization.T("下载失败: ") + ex.Message;
+        }
+        finally
+        {
+            if (!_leftPage)
+            {
+                BusyRing.IsActive = false;
+                DownloadButton.IsEnabled = true;
+                FilesList.IsEnabled = true;
+            }
         }
     }
 

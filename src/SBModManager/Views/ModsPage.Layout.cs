@@ -177,11 +177,55 @@ public sealed partial class ModsPage
             TypeFilter.SelectedItem = selectedType is not null && types.Contains(selectedType, StringComparer.OrdinalIgnoreCase)
                 ? selectedType
                 : "全部类型";
+            // Hide CNS-only dropdowns when the library contains no CNS outfits so the filter bar stays clean.
+            RoleFilter.Visibility = roles.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            TypeFilter.Visibility = types.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         finally
         {
             _suppressFilterRebuild = false;
         }
+    }
+
+    private void ClearFilter_Click(object sender, RoutedEventArgs e)
+    {
+        _suppressFilterRebuild = true;
+        try
+        {
+            SearchBox.Text = "";
+            StateFilter.SelectedIndex = 0;
+            ModTypeFilter.SelectedIndex = 0;
+            if (RoleFilter.Items.Count > 0) RoleFilter.SelectedIndex = 0;
+            if (TypeFilter.Items.Count > 0) TypeFilter.SelectedIndex = 0;
+        }
+        finally
+        {
+            _suppressFilterRebuild = false;
+        }
+        RebuildMods();
+    }
+
+    private void FocusSearch_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        SearchBox.Focus(FocusState.Programmatic);
+        args.Handled = true;
+    }
+
+    private void RefreshAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        Reload();
+        ShowMessage(InfoBarSeverity.Informational, Localization.T("已刷新"), Localization.T("模组库与游戏目录已重新扫描。"));
+        args.Handled = true;
+    }
+
+    private void DeleteAccel_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (XamlRoot is null) return;
+        var focused = FocusManager.GetFocusedElement(XamlRoot);
+        if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return;
+        if (ModList.SelectedItem is not ViewModels.ModItem) return;
+        args.Handled = true;
+        DeleteMod_Click(this, new RoutedEventArgs());
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e)

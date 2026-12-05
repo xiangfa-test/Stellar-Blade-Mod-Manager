@@ -78,20 +78,31 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
         }
 
         StatusText.Text = string.Format(Localization.T("{0} 个模组，拖动排序后点「应用顺序」。"), Items.Count);
+        EmptyOrderPanel.Visibility = Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e) => Reload();
+
+    private void Top_Click(object sender, RoutedEventArgs e) => MoveSelectedTo(0);
 
     private void Up_Click(object sender, RoutedEventArgs e) => MoveSelected(-1);
 
     private void Down_Click(object sender, RoutedEventArgs e) => MoveSelected(+1);
 
+    private void Bottom_Click(object sender, RoutedEventArgs e) => MoveSelectedTo(Items.Count - 1);
+
     private void MoveSelected(int delta)
     {
         if (OrderList.SelectedItem is not LoadOrderItem item) return;
         var index = Items.IndexOf(item);
-        var target = index + delta;
-        if (index < 0 || target < 0 || target >= Items.Count) return;
+        MoveSelectedTo(index + delta);
+    }
+
+    private void MoveSelectedTo(int target)
+    {
+        if (OrderList.SelectedItem is not LoadOrderItem item) return;
+        var index = Items.IndexOf(item);
+        if (index < 0 || target < 0 || target >= Items.Count || index == target) return;
 
         Items.Move(index, target);
         OrderList.SelectedItem = item;
@@ -100,8 +111,9 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
 
     private void OrderList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args) => SaveOrder();
 
-    private void SaveOrder()
+    private void SaveOrder(bool markPending = true)
     {
+        var changed = false;
         for (var i = 0; i < Items.Count; i++)
         {
             var item = Items[i];
@@ -111,10 +123,15 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
             if (record.Priority == i) continue;
             record.Priority = i;
             ModStore.Save(record);
+            changed = true;
         }
 
         State.ReloadLibrary();
-        StatusText.Text = Localization.T("顺序已保存（尚未应用到游戏目录）。");
+        if (markPending && changed)
+        {
+            PendingOrderBar.IsOpen = true;
+            StatusText.Text = Localization.T("顺序已保存（尚未应用到游戏目录）。");
+        }
     }
 
     private bool _applying;
@@ -134,11 +151,12 @@ public sealed partial class LoadOrderPage : Page, ILanguageAwarePage
             if (sender is Control ctrl) ctrl.IsEnabled = false;
             try
             {
-                SaveOrder();
+                SaveOrder(markPending: false);
                 StatusText.Text = Localization.T("正在按加载顺序重建部署…");
                 var (ok, failed) = await Task.Run(() => Deployer.RedeployAll(gameDir));
                 State.ReloadLibrary();
                 Reload();
+                PendingOrderBar.IsOpen = false;
                 StatusText.Text = string.Format(Localization.T("已按加载顺序重建部署：成功 {0}，失败 {1}。"), ok, failed);
 
                 if (failed > 0)

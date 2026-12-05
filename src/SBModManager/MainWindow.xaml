@@ -90,7 +90,7 @@
                 </NavigationViewItem>
                 <NavigationViewItem Content="方案" Tag="profiles">
                     <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8F1;" />
+                        <FontIcon Glyph="&#xE728;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem Content="运行环境" Tag="runtime">
