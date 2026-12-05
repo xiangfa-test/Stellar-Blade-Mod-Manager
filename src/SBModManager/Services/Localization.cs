@@ -105,6 +105,20 @@ public static class Localization
             Log.Warn($"应用翻译失败（{root.GetType().Name}）: {ex.GetType().Name} {ex.Message}");
         }
 
+        // Do not walk into ControlTemplates whose internal TextBlocks use {TemplateBinding}
+        // for Title / Message / PlaceholderText / OnContent / OffContent — writing Text on
+        // those internal template parts permanently breaks TemplateBinding (causing empty InfoBars!).
+        if (root is InfoBar infoBar)
+        {
+            if (infoBar.ActionButton is { } actionBtn) Apply(actionBtn);
+            if (infoBar.Content is DependencyObject contentObj) Apply(contentObj);
+            return;
+        }
+        if (root is TextBox or PasswordBox or AutoSuggestBox or ToggleSwitch)
+        {
+            return;
+        }
+
         int count;
         try
         {
@@ -164,6 +178,14 @@ public static class Localization
         return current;
     }
 
+    private static void SetIfChanged(string current, string next, Action<string> setter)
+    {
+        if (!string.Equals(next, current, StringComparison.Ordinal))
+        {
+            setter(next);
+        }
+    }
+
     private static void ApplyMenuFlyout(MenuFlyout flyout)
     {
         foreach (var item in flyout.Items)
@@ -173,10 +195,10 @@ public static class Localization
                 switch (item)
                 {
                     case MenuFlyoutItem menuItem:
-                        menuItem.Text = TranslateProp(menuItem, "Text", menuItem.Text);
+                        SetIfChanged(menuItem.Text, TranslateProp(menuItem, "Text", menuItem.Text), v => menuItem.Text = v);
                         break;
                     case MenuFlyoutSubItem subItem:
-                        subItem.Text = TranslateProp(subItem, "Text", subItem.Text);
+                        SetIfChanged(subItem.Text, TranslateProp(subItem, "Text", subItem.Text), v => subItem.Text = v);
                         ApplyMenuSubItems(subItem);
                         break;
                 }
@@ -194,11 +216,11 @@ public static class Localization
         {
             if (child is MenuFlyoutItem mi)
             {
-                mi.Text = TranslateProp(mi, "Text", mi.Text);
+                SetIfChanged(mi.Text, TranslateProp(mi, "Text", mi.Text), v => mi.Text = v);
             }
             else if (child is MenuFlyoutSubItem nested)
             {
-                nested.Text = TranslateProp(nested, "Text", nested.Text);
+                SetIfChanged(nested.Text, TranslateProp(nested, "Text", nested.Text), v => nested.Text = v);
                 ApplyMenuSubItems(nested);
             }
         }
@@ -217,7 +239,7 @@ public static class Localization
         }
         else if (tip is ToolTip tipObj && tipObj.Content is string objText)
         {
-            tipObj.Content = TranslateProp(tipObj, "Content", objText);
+            SetIfChanged(objText, TranslateProp(tipObj, "Content", objText), v => tipObj.Content = v);
         }
     }
 
@@ -239,20 +261,20 @@ public static class Localization
                     {
                         if (inline is Run run && !string.IsNullOrEmpty(run.Text))
                         {
-                            run.Text = TranslateProp(run, "Text", run.Text);
+                            SetIfChanged(run.Text, TranslateProp(run, "Text", run.Text), v => run.Text = v);
                         }
                     }
                 }
                 else
                 {
-                    text.Text = TranslateProp(text, "Text", text.Text);
+                    SetIfChanged(text.Text, TranslateProp(text, "Text", text.Text), v => text.Text = v);
                 }
                 break;
 
             case Button button:
                 if (button.Content is string content)
                 {
-                    button.Content = TranslateProp(button, "Content", content);
+                    SetIfChanged(content, TranslateProp(button, "Content", content), v => button.Content = v);
                 }
                 if (button.Flyout is MenuFlyout btnFlyout)
                 {
@@ -261,35 +283,37 @@ public static class Localization
                 break;
 
             case HyperlinkButton link when link.Content is string linkText:
-                link.Content = TranslateProp(link, "Content", linkText);
+                SetIfChanged(linkText, TranslateProp(link, "Content", linkText), v => link.Content = v);
                 break;
 
             case CheckBox check when check.Content is string checkText:
-                check.Content = TranslateProp(check, "Content", checkText);
+                SetIfChanged(checkText, TranslateProp(check, "Content", checkText), v => check.Content = v);
                 break;
 
             case RadioButton radio when radio.Content is string radioText:
-                radio.Content = TranslateProp(radio, "Content", radioText);
+                SetIfChanged(radioText, TranslateProp(radio, "Content", radioText), v => radio.Content = v);
                 break;
 
             case ToggleSwitch toggle:
-                toggle.OnContent = T("开");
-                toggle.OffContent = T("关");
+                var onText = T("开");
+                var offText = T("关");
+                if (!Equals(toggle.OnContent, onText)) toggle.OnContent = onText;
+                if (!Equals(toggle.OffContent, offText)) toggle.OffContent = offText;
                 break;
 
             case SelectorBarItem selectorItem when !string.IsNullOrEmpty(selectorItem.Text):
-                selectorItem.Text = TranslateProp(selectorItem, "Text", selectorItem.Text);
+                SetIfChanged(selectorItem.Text, TranslateProp(selectorItem, "Text", selectorItem.Text), v => selectorItem.Text = v);
                 break;
 
             case AutoSuggestBox suggest when !string.IsNullOrWhiteSpace(suggest.PlaceholderText):
-                suggest.PlaceholderText = TranslateProp(suggest, "Placeholder", suggest.PlaceholderText);
+                SetIfChanged(suggest.PlaceholderText, TranslateProp(suggest, "Placeholder", suggest.PlaceholderText), v => suggest.PlaceholderText = v);
                 break;
 
             case ComboBox combo:
             {
                 if (!string.IsNullOrWhiteSpace(combo.PlaceholderText))
                 {
-                    combo.PlaceholderText = TranslateProp(combo, "Placeholder", combo.PlaceholderText);
+                    SetIfChanged(combo.PlaceholderText, TranslateProp(combo, "Placeholder", combo.PlaceholderText), v => combo.PlaceholderText = v);
                 }
 
                 var items = new List<object>();
@@ -352,37 +376,37 @@ public static class Localization
             }
 
             case TextBox box when !string.IsNullOrWhiteSpace(box.PlaceholderText):
-                box.PlaceholderText = TranslateProp(box, "Placeholder", box.PlaceholderText);
+                SetIfChanged(box.PlaceholderText, TranslateProp(box, "Placeholder", box.PlaceholderText), v => box.PlaceholderText = v);
                 break;
 
             case PasswordBox password when !string.IsNullOrWhiteSpace(password.PlaceholderText):
-                password.PlaceholderText = TranslateProp(password, "Placeholder", password.PlaceholderText);
+                SetIfChanged(password.PlaceholderText, TranslateProp(password, "Placeholder", password.PlaceholderText), v => password.PlaceholderText = v);
                 break;
 
             case InfoBar bar:
-                bar.Title = TranslateProp(bar, "Title", bar.Title);
-                bar.Message = TranslateProp(bar, "Message", bar.Message);
+                SetIfChanged(bar.Title, TranslateProp(bar, "Title", bar.Title), v => bar.Title = v);
+                SetIfChanged(bar.Message, TranslateProp(bar, "Message", bar.Message), v => bar.Message = v);
                 break;
 
             case NavigationViewItem nav when nav.Content is string navText:
-                nav.Content = TranslateProp(nav, "Content", navText);
+                SetIfChanged(navText, TranslateProp(nav, "Content", navText), v => nav.Content = v);
                 break;
 
             case ComboBoxItem comboItem when comboItem.Content is string comboText:
-                comboItem.Content = TranslateProp(comboItem, "Content", comboText);
+                SetIfChanged(comboText, TranslateProp(comboItem, "Content", comboText), v => comboItem.Content = v);
                 break;
 
             case MenuFlyoutItem menuItem:
-                menuItem.Text = TranslateProp(menuItem, "Text", menuItem.Text);
+                SetIfChanged(menuItem.Text, TranslateProp(menuItem, "Text", menuItem.Text), v => menuItem.Text = v);
                 break;
 
             case MenuFlyoutSubItem subItem:
-                subItem.Text = TranslateProp(subItem, "Text", subItem.Text);
+                SetIfChanged(subItem.Text, TranslateProp(subItem, "Text", subItem.Text), v => subItem.Text = v);
                 ApplyMenuSubItems(subItem);
                 break;
 
             case ToolTip tip when tip.Content is string tipText:
-                tip.Content = TranslateProp(tip, "Content", tipText);
+                SetIfChanged(tipText, TranslateProp(tip, "Content", tipText), v => tip.Content = v);
                 break;
         }
     }

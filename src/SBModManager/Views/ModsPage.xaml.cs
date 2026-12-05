@@ -96,7 +96,11 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     // ---------------------------------------------------------------- reload
 
     /// <summary>Re-render text this page built in code after a live language switch.</summary>
-    public void OnLanguageChanged() => Reload();
+    public void OnLanguageChanged()
+    {
+        Reload();
+        UpdateBatchBar();
+    }
 
     private void Reload()
     {
@@ -203,6 +207,9 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         if (ModList is null) return;
         var filter = SearchBox?.Text?.Trim() ?? "";
         var selectedId = (ModList.SelectedItem as ModItem)?.Record.Id;
+        var selectedIds = IsMultiSelect
+            ? ModList.SelectedItems.OfType<ModItem>().Select(m => m.Record.Id).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
 
         var conflictCounts = new Dictionary<string, ModConflictStat>(StringComparer.OrdinalIgnoreCase);
         if (GameDir is { } gameDir)
@@ -287,7 +294,17 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         {
             Mods.ReplaceAll(rebuilt);
 
-            if (selectedId is not null)
+            if (selectedIds is not null)
+            {
+                foreach (var item in Mods)
+                {
+                    if (selectedIds.Contains(item.Record.Id))
+                    {
+                        ModList.SelectedItems.Add(item);
+                    }
+                }
+            }
+            else if (selectedId is not null)
             {
                 var again = Mods.FirstOrDefault(m => m.Record.Id == selectedId);
                 if (again is not null)
@@ -300,6 +317,7 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
         {
             _rebuildingList = false;
         }
+        UpdateBatchBar();
 
         var hasActiveFilter = filter.Length > 0 ||
                               stateTag != "all" ||
@@ -850,7 +868,19 @@ public sealed partial class ModsPage : Page, ILanguageAwarePage
     // ---------------------------------------------------------------- details
 
     private void ModList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        => UpdateDetails(ModList.SelectedItem as ModItem);
+    {
+        UpdateBatchBar();
+        if (IsMultiSelect)
+        {
+            var latest = e.AddedItems.OfType<ModItem>().LastOrDefault()
+                         ?? ModList.SelectedItems.OfType<ModItem>().LastOrDefault();
+            UpdateDetails(latest);
+        }
+        else
+        {
+            UpdateDetails(ModList.SelectedItem as ModItem);
+        }
+    }
 
     // ---------------------------------------------------------------- automation names
 

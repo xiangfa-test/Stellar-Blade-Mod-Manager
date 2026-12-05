@@ -8,6 +8,8 @@
 
     <Page.KeyboardAccelerators>
         <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="FocusSearch_Invoked" />
+        <KeyboardAccelerator Key="A" Modifiers="Control" Invoked="SelectAll_Invoked" />
+        <KeyboardAccelerator Key="Escape" Invoked="ExitMultiSelect_Invoked" />
         <KeyboardAccelerator Key="F5" Invoked="RefreshAccel_Invoked" />
         <KeyboardAccelerator Key="Delete" Invoked="DeleteAccel_Invoked" />
     </Page.KeyboardAccelerators>
@@ -76,6 +78,21 @@
                     </Button>
                     <Button Click="DisableAll_Click" ToolTipService.ToolTip="停用当前列表中的所有已启用模组">
                         <TextBlock Text="全部停用" />
+                    </Button>
+                    <ToggleButton
+                        x:Name="MultiSelectButton"
+                        Click="MultiSelectButton_Click"
+                        ToolTipService.ToolTip="开启/关闭复选框多选模式">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon FontSize="13" Glyph="&#xE762;" />
+                            <TextBlock Text="多选" />
+                        </StackPanel>
+                    </ToggleButton>
+                    <Button
+                        x:Name="SelectAllButton"
+                        Click="SelectAllButton_Click"
+                        ToolTipService.ToolTip="全选当前列表中的所有模组 (Ctrl+A)">
+                        <TextBlock Text="全选" />
                     </Button>
                     <Button Click="Refresh_Click" ToolTipService.ToolTip="重新扫描模组库和游戏目录 (F5)">
                         <FontIcon Glyph="&#xE72C;" />
@@ -183,6 +200,46 @@
                     Content="重置筛选"
                     Visibility="Collapsed" />
             </ui:WrapPanel>
+
+            <!--  Contextual batch action bar shown in multi-select mode  -->
+            <Border
+                x:Name="BatchActionBar"
+                Padding="12,8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Visibility="Collapsed">
+                <ui:WrapPanel HorizontalSpacing="8" VerticalSpacing="8">
+                    <TextBlock
+                        x:Name="BatchSelectionText"
+                        Margin="0,0,6,0"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource BodyStrongTextBlockStyle}" />
+                    <Button Click="BatchSelectAll_Click" Content="全选" />
+                    <Button Click="BatchInvert_Click" Content="反选" />
+                    <Button Click="BatchClear_Click" Content="取消全选" />
+                    <Button
+                        x:Name="BatchEnableButton"
+                        Click="BatchEnable_Click"
+                        Content="启用所选"
+                        Style="{StaticResource AccentButtonStyle}" />
+                    <Button
+                        x:Name="BatchDisableButton"
+                        Click="BatchDisable_Click"
+                        Content="停用所选" />
+                    <Button
+                        x:Name="BatchTagButton"
+                        Click="BatchTag_Click"
+                        Content="批量标签…" />
+                    <Button
+                        x:Name="BatchDeleteButton"
+                        Click="BatchDelete_Click"
+                        Content="删除所选"
+                        Style="{StaticResource DangerButtonStyle}" />
+                    <Button Click="ExitMultiSelect_Click" Content="退出多选" />
+                </ui:WrapPanel>
+            </Border>
         </StackPanel>
 
         <!--  Lists  -->

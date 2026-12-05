@@ -223,6 +223,13 @@ public sealed partial class ModsPage
         if (XamlRoot is null) return;
         var focused = FocusManager.GetFocusedElement(XamlRoot);
         if (focused is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return;
+        if (IsMultiSelect)
+        {
+            if (ModList.SelectedItems.Count == 0) return;
+            args.Handled = true;
+            BatchDelete_Click(this, new RoutedEventArgs());
+            return;
+        }
         if (ModList.SelectedItem is not ViewModels.ModItem) return;
         args.Handled = true;
         DeleteMod_Click(this, new RoutedEventArgs());
